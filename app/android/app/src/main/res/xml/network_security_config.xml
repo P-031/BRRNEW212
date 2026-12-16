@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- แอปตัวจริงคุยกับเซิร์ฟเวอร์ในวงแลนผ่าน http -->
+    <base-config cleartextTrafficPermitted="true" />
+    <!-- เชื่อ user CA เฉพาะ debug build — ใช้ตอน sniff traffic
+         ผ่าน mitmproxy/Charles; release build ไม่ได้รับผลกระทบ -->
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </debug-overrides>
+</network-security-config>

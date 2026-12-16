@@ -1,0 +1,306 @@
+// Passwords stay in Keycloak. This database stores the cane-field data.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  extensions = [postgis]
+}
+
+enum Role {
+  FARMER
+  OFFICER
+}
+
+enum TaskKind {
+  PLANT
+  FERTILIZE
+  SPRAY
+  HARVEST
+  PREPARE
+  CARE
+}
+
+enum RecordKind {
+  PLOT
+  YIELD
+  TASK
+  ACTIVITY
+}
+
+model User {
+  id          String   @id @default(cuid())
+  keycloakId  String   @unique
+  username    String   @unique
+  role        Role
+  displayName String
+  phone       String?
+  email       String?
+  photoUrl    String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  plots      Plot[]
+  caringFor  FarmerCare[] @relation("OfficerCare")
+  caretakers FarmerCare[] @relation("FarmerCare")
+  notifications Notification[]
+
+  @@index([role])
+}
+
+/// One extension officer can follow many farmers.
+model FarmerCare {
+  officerId String
+  farmerId  String
+  createdAt DateTime @default(now())
+  officer   User     @relation("OfficerCare", fields: [officerId], references: [id], onDelete: Cascade)
+  farmer    User     @relation("FarmerCare", fields: [farmerId], references: [id], onDelete: Cascade)
+
+  @@id([officerId, farmerId])
+  @@index([farmerId])
+}
+
+model Plot {
+  id        String                                 @id @default(cuid())
+  farmerId  String
+  name      String
+  variety   String                                 @default("")
+  areaSqm   Float
+  centerLat Float
+  centerLng Float
+  /// Crop season this plot belongs to. Chosen before load or save. Never changed later.
+  season    String
+  officerName String?
+  project     String?
+  caneGroup   String?
+  zone        String?
+  province    String?
+  district    String?
+  subdistrict String?
+  village     String?
+  rootNo      String?
+  sequenceNo  String?
+  prevPlotNo  String?
+  caneType    String?
+  caneVariety String?
+  ownership   String?
+  terrain     String?
+  hasLoss     String?
+  lossRai     Float?
+  targetYield Float?
+  note        String?
+  /// harvest = กลุ่มตัด, maintain = กลุ่มบำรุง
+  groupKind   String?
+  status      String?
+  /// ชาวไร่วัดใหม่แล้วส่ง = false จนกว่าเจ้าหน้าที่จะอนุมัติ จึงโชว์บนแผนที่
+  published Boolean @default(true)
+  /// เปิดแปลง / ตัดอ้อย / ปิดแปลง
+  cutStatus String?
+  plantedAt     DateTime? @db.Date
+  maintainGroup String?
+  harvestGroup  String?
+  photoUrl      String?
+
+  requests PlotRequest[]  
+  activities  PlotActivity[]
+  /// Read and written with raw SQL in src/boundary.ts. Prisma Client cannot touch this column.
+  boundary   Unsupported("geometry(Polygon, 4326)")?
+  /// Bumped on every change. Offline edits must send the version they started from.
+  version    Int                                    @default(1)
+  surveyedAt DateTime?
+  createdAt  DateTime                               @default(now())
+  updatedAt  DateTime                               @updatedAt
+
+  farmer  User          @relation(fields: [farmerId], references: [id], onDelete: Cascade)
+  yields  YieldRecord[]
+  tasks   FieldTask[]
+  surveys PlotSurvey[]
+  riskPoint RiskPoint?
+  promotion PlotProject?
+  confirm PlotConfirm?
+  cut     PlotCut?
+
+  @@index([farmerId, createdAt, id])
+  @@index([farmerId, updatedAt])
+  @@index([farmerId, season])
+  @@index([season, updatedAt, id])
+  @@index([published, createdAt, id])
+  @@index([boundary], type: Gist)
+}
+
+/// Every walk around a plot, oldest first. The newest one is the plot's boundary.
+model PlotSurvey {
+  id         String   @id @default(cuid())
+  plotId     String
+  startedAt  DateTime
+  finishedAt DateTime
+  /// [{ latitude, longitude, accuracyM, capturedAt }] in walking order.
+  corners    Json
+  areaSqm    Float
+  createdAt  DateTime @default(now())
+  plot       Plot     @relation(fields: [plotId], references: [id], onDelete: Cascade)
+
+  @@index([plotId, createdAt])
+}
+
+model YieldRecord {
+  id         String   @id @default(cuid())
+  plotId     String
+  season     String
+  weightTons Float
+  version    Int      @default(1)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  plot       Plot     @relation(fields: [plotId], references: [id], onDelete: Cascade)
+
+  @@index([plotId, createdAt])
+  @@index([updatedAt])
+}
+
+model FieldTask {
+  id        String   @id @default(cuid())
+  plotId    String
+  kind      TaskKind
+  date      DateTime @db.Date
+  done      Boolean  @default(false)
+  version   Int      @default(1)
+  updatedAt DateTime @updatedAt
+  plot      Plot     @relation(fields: [plotId], references: [id], onDelete: Cascade)
+
+  @@index([plotId, date])
+  @@index([updatedAt])
+}
+
+model PlotActivity {
+  id        String    @id
+  plotId    String
+  plantedAt DateTime? @db.Date
+  detailPending Boolean @default(false)
+  photoCount  Int     @default(0)
+  detail      Json?
+  version     Int     @default(1)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  plot        Plot      @relation(fields: [plotId], references: [id], onDelete: Cascade)
+  photos      ActivityPhoto[]
+
+  @@index([plotId, createdAt])
+  @@index([updatedAt])
+}
+
+model ActivityPhoto {
+  id          String    @id @default(cuid())
+  activityId  String
+  url         String
+  createdAt   DateTime  @default(now())
+  activity    PlotActivity @relation(fields: [activityId], references: [id], onDelete: Cascade)
+
+  @@index([activityId])
+}
+
+model RiskPoint{
+  plotId    String  @id
+  type      String
+  name      String?
+  note      String?
+  severity  Int?
+  updatedAt DateTime  @updatedAt
+  plot      Plot      @relation(fields: [plotId],references: [id], onDelete: Cascade)
+}
+
+/// Lets offline devices learn about deletes. Deleting a plot also removes its yields and tasks.
+model DeletedRecord {
+  kind      RecordKind
+  recordId  String
+  farmerId  String
+  plotId    String?
+  /// Season of the deleted plot, so a sync for one season does not receive the others.
+  season    String?
+  deletedAt DateTime   @default(now())
+
+  @@id([kind, recordId])
+  @@index([farmerId, deletedAt])
+}
+
+model PlotRequest {
+  id        String  @id @default(cuid())
+  plotId    String
+  kind      String
+  value     String  @default("")
+  status    String  @default("รออนุมัติ")
+  requester String?
+  payload   Json?
+  createdAt DateTime  @default(now())
+  plot      Plot      @relation(fields: [plotId], references: [id], onDelete: Cascade)
+  notifications Notification[]
+  @@index([plotId, createdAt])
+  @@index([status, createdAt])
+}
+
+model FromOption {
+  group String
+  label String
+  sort  Int   @default(0)
+
+  @@id([group, label])
+}
+
+model Place {
+  province    String
+  district    String
+  subdistrict String
+  village     String
+
+  @@id([province, district, subdistrict, village])
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  title     String
+  body      String
+  requestId String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  request   PlotRequest?  @relation(fields: [requestId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([userId, readAt])
+}
+
+model PlotProject {
+  plotId      String    @id
+  items       String[]
+  choices     Json?
+  passed      Boolean   @default(false)
+  updatedAt   DateTime  @updatedAt
+  plot        Plot      @relation(fields: [plotId], references: [id], onDelete: Cascade)
+}
+
+model PlotConfirm {
+  plotId      String    @id
+  targetYear  String?
+  status      String?
+  note        String?
+  photoCount  Int       @default(0)
+  recordedBy  String?
+  updatedAt   DateTime  @updatedAt
+  plot        Plot      @relation(fields: [plotId], references: [id], onDelete: Cascade)
+}
+
+model PlotCut {
+  plotId        String    @id
+  status        String
+  statusCode    String?
+  startDate     DateTime? @db.Date
+  endDate       DateTime? @db.Date
+  estimateTons  Float?
+  cutCaneTons   Float?
+  updatedAt     DateTime  @updatedAt
+  plot          Plot      @relation(fields: [plotId], references: [id], onDelete: Cascade)
+}
