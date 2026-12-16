@@ -1,0 +1,1 @@
+CREATE INDEX IF NOT EXISTS "Plot_published_createdAt_id_idx" ON "Plot"("published", "createdAt", "id");

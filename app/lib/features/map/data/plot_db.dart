@@ -1,0 +1,478 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:sqflite/sqflite.dart';
+
+import 'package:brr/features/map/data/plot_record.dart';
+
+/// เวอร์ชันรูปแบบข้อมูลแปลงที่เก็บใน SQLite
+/// 1 = สำเนาเดิม (backend ยังไม่ส่ง meta เช่น zone/caneType/caneGroup)
+/// 2 = มี meta ครบ เก็บเป็น JSON ทั้งก้อน
+/// 3 = พิกัดไบนารี + คอลัมน์ — สำเนาเวอร์ชัน 2 ย้ายในเครื่องได้โดยไม่ต้องโหลดใหม่
+const plotPayloadVersion = '3';
+
+/// แจ้งแผนที่ที่เปิดอยู่ว่าสำเนาในเครื่องถูกสลับชุดแล้ว
+final plotStoreRevision = ValueNotifier<int>(0);
+
+void bumpPlotStoreRevision() {
+  plotStoreRevision.value++;
+}
+
+class PlotDb {
+  PlotDb._(this._db);
+  final Database _db;
+
+  // เก็บ handle ต่อไฟล์ไว้ใช้ซ้ำ — เดิมเปิด/ปิดใหม่ทุกครั้งที่เลื่อนแผนที่
+  static final Map<String, Future<PlotDb>> _cache = {};
+
+  Future<void> _chain = Future.value();
+
+  /// อ่าน/เขียนทีละงานต่อไฟล์ กันสลับตารางชนกับคำถามกรอบหรือการวาดช่อง
+  Future<T> locked<T>(Future<T> Function() op) {
+    final done = Completer<void>();
+    final previous = _chain;
+    _chain = done.future;
+    return previous.then((_) => op()).whenComplete(done.complete);
+  }
+
+  /// หนึ่งไฟล์ต่อผู้ใช้ต่อปีการผลิต เช่น plots_uid_season.db
+  static Future<PlotDb> open(String uid, String season) async {
+    final dir = await getDatabasesPath();
+    final safe = season.replaceAll(RegExp(r'[^A-Za-z0-9ก-๙_-]'), '_');
+    final path = '$dir/plots_${uid}_$safe.db';
+    final key = _normPath(path);
+
+    final cached = _cache[key];
+    if (cached != null) {
+      try {
+        final live = await cached;
+        if (live._db.isOpen) return live;
+      } catch (_) {}
+      if (identical(_cache[key], cached)) _cache.remove(key);
+    }
+
+    final opening = _openFile(path);
+    _cache[key] = opening;
+    try {
+      return await opening;
+    } catch (_) {
+      if (identical(_cache[key], opening)) _cache.remove(key);
+      rethrow;
+    }
+  }
+
+  /// คีย์ cache ต้องตรงกับ f.path จาก Directory.list (Windows ใช้ \ และไม่สนตัวพิมพ์)
+  /// ใช้เฉพาะเป็นคีย์ — ชื่อไฟล์จริงไม่ถูกแก้
+  static String _normPath(String p) =>
+      Platform.isWindows ? p.replaceAll('/', '\\').toLowerCase() : p;
+
+  static Future<void> _createSeen(Database db) =>
+      db.execute('CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY)');
+
+  static Future<void> _createIndexes(DatabaseExecutor db, String table) async {
+    final suffix = table == 'plot' ? '' : '_$table';
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS plot_bbox$suffix ON $table(minLng, maxLng, minLat, maxLat)',
+    );
+  }
+
+  static Future<PlotDb> _openFile(String path) async {
+    final db = await openDatabase(
+      path,
+      version: 2,
+      onCreate: (db, _) async {
+        await db.execute(createPlotTableSql('plot'));
+        await _createIndexes(db, 'plot');
+        await db.execute('CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)');
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) await _migrateToCompact(db);
+      },
+    );
+    final handle = PlotDb._(db);
+    await handle._ensureCompact();
+    return handle;
+  }
+
+  Future<void> _ensureCompact() async {
+    final info = await _db.rawQuery('PRAGMA table_info(plot)');
+    final names = {for (final row in info) '${row['name']}'};
+    if (names.contains('json') || !names.contains('ring')) {
+      await _migrateToCompact(_db);
+    }
+    final version = await getMeta('payloadVersion');
+    if (version == '2') {
+      await setMeta('payloadVersion', plotPayloadVersion);
+    }
+  }
+
+  static Future<void> _migrateToCompact(Database db) async {
+    final info = await db.rawQuery('PRAGMA table_info(plot)');
+    if (info.isEmpty) {
+      await db.execute(createPlotTableSql('plot'));
+      await _createIndexes(db, 'plot');
+      return;
+    }
+    final names = {for (final row in info) '${row['name']}'};
+    if (!names.contains('json')) {
+      if (!names.contains('ring')) {
+        await db.execute('DROP TABLE IF EXISTS plot');
+        await db.execute(createPlotTableSql('plot'));
+        await _createIndexes(db, 'plot');
+      }
+      return;
+    }
+
+    await db.execute('DROP TABLE IF EXISTS plot_compact');
+    await db.execute(createPlotTableSql('plot_compact'));
+    const page = 200;
+    var offset = 0;
+    while (true) {
+      final rows = await db.query('plot', limit: page, offset: offset);
+      if (rows.isEmpty) break;
+      final batch = db.batch();
+      for (final row in rows) {
+        final raw = row['json'];
+        if (raw is! String) continue;
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is! Map) continue;
+          final box = _boxFromLegacy(row);
+          batch.insert(
+            'plot_compact',
+            compactPlotRow(
+              Map<String, dynamic>.from(decoded),
+              id: '${row['id'] ?? decoded['id'] ?? ''}',
+              updatedAt: row['updatedAt']?.toString(),
+              box: box,
+            ),
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        } catch (_) {}
+      }
+      await batch.commit(noResult: true);
+      if (rows.length < page) break;
+      offset += page;
+      await Future<void>.delayed(Duration.zero);
+    }
+    await db.execute('DROP TABLE plot');
+    await db.execute('ALTER TABLE plot_compact RENAME TO plot');
+    await _createIndexes(db, 'plot');
+    await db.insert('meta', {
+      'k': 'payloadVersion',
+      'v': plotPayloadVersion,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  static (double, double, double, double)? _boxFromLegacy(
+    Map<String, Object?> row,
+  ) {
+    final w = (row['minLng'] as num?)?.toDouble();
+    final s = (row['minLat'] as num?)?.toDouble();
+    final e = (row['maxLng'] as num?)?.toDouble();
+    final n = (row['maxLat'] as num?)?.toDouble();
+    if (w == null || s == null || e == null || n == null) return null;
+    return (w, s, e, n);
+  }
+
+  Future<void> insertRows(
+    List<Map<String, Object?>> rows, {
+    String table = 'plot',
+  }) async {
+    if (rows.isEmpty) return;
+    await _db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final row in rows) {
+        batch.insert(table, row, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  Future<void> deleteIds(List<String> ids, {String table = 'plot'}) async {
+    if (ids.isEmpty) return;
+    await _db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final id in ids) {
+        batch.delete(table, where: 'id = ?', whereArgs: [id]);
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  /// จำ id ที่เซิร์ฟเวอร์ส่งมาระหว่างโหลดใหม่ทั้งปี
+  Future<void> markSeen(List<String> ids) async {
+    if (ids.isEmpty) return;
+    await _createSeen(_db);
+    await _db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final id in ids) {
+        batch.insert('seen', {
+          'id': id,
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  Future<void> clearSeen() async {
+    await _createSeen(_db);
+    await _db.delete('seen');
+  }
+
+  /// ลบแปลงที่เซิร์ฟเวอร์ไม่ได้ส่งมาเลยในรอบโหลดใหม่ทั้งปี (ถูกลบ/ยกเลิกเผยแพร่ไปแล้ว)
+  Future<int> deleteUnseen({String table = 'plot'}) async {
+    await _createSeen(_db);
+    return _db.delete(table, where: 'id NOT IN (SELECT id FROM seen)');
+  }
+
+  Future<String?> getMeta(String k) async {
+    final r = await _db.query('meta', where: 'k = ?', whereArgs: [k]);
+    return r.isEmpty ? null : r.first['v'] as String?;
+  }
+
+  Future<void> setMeta(String k, String v) => _db.insert('meta', {
+    'k': k,
+    'v': v,
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  Future<void> clearMeta(List<String> keys) async {
+    if (keys.isEmpty) return;
+    await _db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final k in keys) {
+        batch.delete('meta', where: 'k = ?', whereArgs: [k]);
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  Future<int> count({String table = 'plot'}) async =>
+      Sqflite.firstIntValue(
+        await _db.rawQuery('SELECT COUNT(*) FROM $table'),
+      ) ??
+      0;
+
+  Future<bool> hasStaging() async {
+    final rows = await _db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'plot_next'",
+    );
+    return rows.isNotEmpty;
+  }
+
+  /// คัดลอกชุดที่ใช้อยู่ไปตารางพัก แล้วเขียนของใหม่ลงตารางพัก
+  /// แผนที่ยังอ่านตาราง plot ได้ตลอด จนกว่าจะสลับ
+  Future<void> beginStaging({required bool copyCurrent}) async {
+    await _db.execute('DROP TABLE IF EXISTS plot_next');
+    await _db.execute(createPlotTableSql('plot_next'));
+    if (copyCurrent) {
+      await _db.execute('INSERT INTO plot_next SELECT * FROM plot');
+    }
+    await setMeta('syncTarget', 'plot_next');
+  }
+
+  Future<void> discardStaging() async {
+    await _db.execute('DROP TABLE IF EXISTS plot_next');
+    await clearMeta(['syncTarget']);
+  }
+
+  Future<void> commitStaging() async {
+    if (!await hasStaging()) return;
+    await _db.transaction((txn) async {
+      await txn.execute('DROP TABLE IF EXISTS plot');
+      await txn.execute('ALTER TABLE plot_next RENAME TO plot');
+    });
+    await _createIndexes(_db, 'plot');
+    final gen = int.tryParse(await getMeta('dataGen') ?? '0') ?? 0;
+    await setMeta('dataGen', '${gen + 1}');
+    await clearMeta(['syncTarget']);
+    bumpPlotStoreRevision();
+  }
+
+  Future<int> dataGen() async =>
+      int.tryParse(await getMeta('dataGen') ?? '0') ?? 0;
+
+  Future<void> bumpGen() async {
+    final gen = await dataGen();
+    await setMeta('dataGen', '${gen + 1}');
+    bumpPlotStoreRevision();
+  }
+
+  String get writeTableHint => 'plot';
+
+  Future<String> activeWriteTable() async {
+    final target = await getMeta('syncTarget');
+    if (target == 'plot_next' && await hasStaging()) return 'plot_next';
+    return 'plot';
+  }
+
+  bool _boxesBackfilled = false;
+
+  /// แถวที่ไม่มี bbox จะไม่ถูกเจอในคำถามกรอบ — เติมจากจุดกลางครั้งเดียว
+  Future<void> _backfillBoxes() async {
+    if (_boxesBackfilled) return;
+    _boxesBackfilled = true;
+    await _db.rawUpdate('''
+      UPDATE plot
+      SET minLng = centerLng, maxLng = centerLng, minLat = centerLat, maxLat = centerLat
+      WHERE (minLng IS NULL OR minLat IS NULL OR maxLng IS NULL OR maxLat IS NULL)
+        AND centerLat IS NOT NULL AND centerLng IS NOT NULL
+    ''');
+  }
+
+  /// แปลงที่ขอบเขตตัดกับกรอบ — คืนแถวคอลัมน์ (ใช้ index bbox)
+  /// เรียงจากแปลงที่ใกล้กลางกรอบก่อน ถ้ามี [limit]
+  Future<List<Map<String, Object?>>> queryBoxRows(
+    double w,
+    double s,
+    double e,
+    double n, {
+    int? limit,
+    int offset = 0,
+    List<String>? columns,
+  }) async {
+    await _backfillBoxes();
+    final cx = (w + e) / 2;
+    final cy = (s + n) / 2;
+    return _db.query(
+      'plot',
+      columns: columns,
+      where: 'maxLng >= ? AND minLng <= ? AND maxLat >= ? AND minLat <= ?',
+      whereArgs: [w, e, s, n],
+      orderBy:
+          '((minLng + maxLng) / 2.0 - $cx) * ((minLng + maxLng) / 2.0 - $cx) + '
+          '((minLat + maxLat) / 2.0 - $cy) * ((minLat + maxLat) / 2.0 - $cy), id',
+      limit: limit,
+      offset: offset == 0 ? null : offset,
+    );
+  }
+
+  /// คงชื่อเดิมไว้ให้ผู้เรียกที่ยังอ่าน JSON — คืนรายการว่างหลังย้ายรูปแบบ
+  Future<List<String>> queryBox(
+    double w,
+    double s,
+    double e,
+    double n, {
+    int limit = 500,
+  }) async {
+    return const [];
+  }
+
+  Future<List<Map<String, Object?>>> columnPage(
+    int offset,
+    int limit, {
+    List<String>? columns,
+  }) {
+    return _db.query('plot', columns: columns, limit: limit, offset: offset);
+  }
+
+  /// JSON ทีละหน้า — รูปแบบใหม่ไม่มี JSON แล้ว คืนว่าง
+  Future<List<String>> jsonPage(int offset, int limit) async => const [];
+
+  Future<Map<String, Object?>?> rowById(String id) async {
+    final rows = await _db.query('plot', where: 'id = ?', whereArgs: [id]);
+    return rows.isEmpty ? null : rows.first;
+  }
+
+  Future<void> updateColumns(String id, Map<String, Object?> values) async {
+    if (values.isEmpty) return;
+    await _db.update('plot', values, where: 'id = ?', whereArgs: [id]);
+  }
+
+  static const _distinctColumns = {
+    'productionYear',
+    'zone',
+    'caneType',
+    'caneGroup',
+  };
+
+  Future<List<String>> distinctValues(String column) async {
+    if (!_distinctColumns.contains(column)) return const [];
+    final rows = await _db.rawQuery(
+      'SELECT DISTINCT $column AS v FROM plot '
+      'WHERE $column IS NOT NULL AND TRIM($column) != \'\' '
+      'ORDER BY $column',
+    );
+    return [for (final row in rows) '${row['v']}'];
+  }
+
+  /// จำนวนแปลงที่กรอบขอบตัดกับจอ — ใช้ตัวเลข "พบ N แปลง" ตอนออฟไลน์
+  Future<int> countBox(double w, double s, double e, double n) async {
+    await _backfillBoxes();
+    return Sqflite.firstIntValue(
+          await _db.rawQuery(
+            'SELECT COUNT(*) FROM plot WHERE maxLng >= ? AND minLng <= ? AND maxLat >= ? AND minLat <= ?',
+            [w, e, s, n],
+          ),
+        ) ??
+        0;
+  }
+
+  /// กรอบครอบแปลงทั้งปีในเครื่อง
+  Future<({double w, double s, double e, double n})?> bounds() async {
+    await _backfillBoxes();
+    final rows = await _db.rawQuery(
+      'SELECT MIN(minLng) AS w, MIN(minLat) AS s, MAX(maxLng) AS e, MAX(maxLat) AS n FROM plot',
+    );
+    if (rows.isEmpty) return null;
+    final row = rows.first;
+    final w = (row['w'] as num?)?.toDouble();
+    final s = (row['s'] as num?)?.toDouble();
+    final e = (row['e'] as num?)?.toDouble();
+    final n = (row['n'] as num?)?.toDouble();
+    if (w == null || s == null || e == null || n == null) return null;
+    if (w >= e || s >= n) return null;
+    return (w: w, s: s, e: e, n: n);
+  }
+
+  static void _collectSeason(
+    List<Map<String, Object?>> r,
+    Map<String, DateTime> out,
+  ) {
+    final m = {for (final e in r) e['k'] as String: e['v'] as String?};
+    final s = m['season'];
+    final at = DateTime.tryParse(m['syncedAt'] ?? '');
+    if (s != null && at != null) out[s] = at;
+  }
+
+  /// ปีที่ซิงก์สำเร็จแล้วของผู้ใช้ [uid] บนเครื่องนี้
+  /// ถ้าไฟล์นั้นมี handle ค้างอยู่ใน cache ให้อ่านผ่านตัวนั้น ไม่เปิดซ้ำ
+  static Future<Map<String, DateTime>> syncedSeasons(String uid) async {
+    final dir = Directory(await getDatabasesPath());
+    final out = <String, DateTime>{};
+    if (!await dir.exists()) return out;
+    final prefix = 'plots_${uid}_';
+    await for (final f in dir.list()) {
+      final name = f.uri.pathSegments.last;
+      if (!name.startsWith(prefix) || !name.endsWith('.db')) continue;
+      try {
+        final cached = _cache[_normPath(f.path)];
+        if (cached != null) {
+          final live = await cached;
+          if (live._db.isOpen) {
+            _collectSeason(
+              await live._db.query('meta', where: "k IN ('season','syncedAt')"),
+              out,
+            );
+            continue;
+          }
+        }
+        final db = await openDatabase(f.path, readOnly: true);
+        try {
+          _collectSeason(
+            await db.query('meta', where: "k IN ('season','syncedAt')"),
+            out,
+          );
+        } finally {
+          await db.close();
+        }
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  /// handle ถูกใช้ร่วมกัน จึงไม่ปิดจริงที่นี่ (ผู้เรียกเดิมที่เรียก close() ยังทำงานได้)
+  Future<void> close() async {}
+}

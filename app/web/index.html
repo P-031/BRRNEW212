@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <!--
+    If you are serving your web app in a path other than the root, change the
+    href value below to reflect the base path you are serving from.
+
+    The path provided below has to start and end with a slash "/" in order for
+    it to work correctly.
+
+    For more details:
+    * https://developer.mozilla.org/en-US/docs/Web/HTML/Element/base
+
+    This is a placeholder for base href that will be replaced by the value of
+    the `--base-href` argument provided to `flutter build`.
+  -->
+  <base href="$FLUTTER_BASE_HREF">
+
+  <meta charset="UTF-8">
+  <meta content="IE=Edge" http-equiv="X-UA-Compatible">
+  <meta name="description" content="BRR mobile app">
+
+  <!-- iOS meta tags & icons -->
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="brr">
+  <link rel="apple-touch-icon" href="icons/Icon-192.png">
+
+  <!-- Favicon -->
+  <link rel="icon" type="image/png" href="favicon.png"/>
+
+  <title>brr</title>
+  <link rel="manifest" href="manifest.json">
+</head>
+<body>
+  <!--
+    You can customize the "flutter_bootstrap.js" script.
+    This is useful to provide a custom configuration to the Flutter loader
+    or to give the user feedback during the initialization process.
+
+    For more details:
+    * https://docs.flutter.dev/platform-integration/web/initialization
+  -->
+  <!-- Google Maps JS API — web-only key (restrict: HTTP referrers + Maps JavaScript API) -->
+  <script src="https://maps.googleapis.com/maps/api/js?key=AIzaSyC02wln478M7ym8FqB1KdMiPbnKhMF8lgs"></script>
+  <script>
+    // Google Maps ใน Flutter platform view ไม่ relayout เองเมื่อ
+    // container ถูกสร้างตอน layout ยังไม่เสร็จ (tile ค้างจนกว่าจะ
+    // มี input event) — canonical fix ของ JS apps คือปล่อย resize
+    // event ให้ SDK relayout เอง (เทียบเท่า
+    // google.maps.event.trigger(map, 'resize')) — ทำครั้งเดียว
+    // ครอบทุก map ที่จะถูก mount ตลอดอายุหน้า
+    (function () {
+      var timer = null;
+      function kick() {
+        // debounce — platform view เด้งหลายตัวติดกันก็ resize ครั้งเดียว
+        clearTimeout(timer);
+        timer = setTimeout(function () {
+          window.dispatchEvent(new Event('resize'));
+        }, 200);
+      }
+      // ทุกครั้งที่ platform view (map) ถูกเพิ่มเข้า DOM → kick
+      new MutationObserver(function (muts) {
+        for (var i = 0; i < muts.length; i++) {
+          for (var j = 0; j < muts[i].addedNodes.length; j++) {
+            var n = muts[i].addedNodes[j];
+            if (
+              n.nodeType === 1 &&
+              (n.tagName === 'FLT-PLATFORM-VIEW' ||
+                (n.querySelector && n.querySelector('flt-platform-view')))
+            ) {
+              kick();
+              return;
+            }
+          }
+        }
+      }).observe(document.body, { childList: true, subtree: true });
+      // กลับมาที่ tab → map ที่ค้างอยู่ relayout ให้
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden) kick();
+      });
+    })();
+  </script>
+  <script src="flutter_bootstrap.js" async></script>
+</body>
+</html>

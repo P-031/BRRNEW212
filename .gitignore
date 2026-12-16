@@ -1,0 +1,8 @@
+.env
+node_modules
+dist
+*.log
+docs/
+uploads/
+.grok-backup/
+.cursor/
