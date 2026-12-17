@@ -1,4 +1,6 @@
 import 'offline_filter_outline.dart';
+import 'plot_cache_policy.dart';
+import 'plot_cache_writer.dart';
 import 'plot_db.dart';
 import 'plot_sync.dart';
 import 'plot_tile_source.dart';
@@ -14,8 +16,10 @@ import 'package:latlong2/latlong.dart';
 
 import 'package:brr/core/config/api_config.dart';
 import 'package:brr/core/config/api_endpoints.dart';
+import 'package:brr/features/all_areas_map/data/local_plot_cache.dart';
 import 'package:brr/features/map/data/parcel_local_store.dart';
 import 'package:brr/features/map/models/activity_draft.dart';
+import 'package:brr/features/map/models/deleted_plot.dart';
 import 'package:brr/features/map/models/fert_round.dart';
 import 'package:brr/features/map/models/parcel.dart';
 import 'package:brr/features/map/models/parcel_meta.dart';
@@ -912,7 +916,8 @@ class ParcelService {
   static final Map<String, Future<void>> _seasonSync = {};
 
   /// ดาวน์โหลด/อัปเดตแปลงของ [years] ลง SQLite (ปีไม่ระบุ/null ข้าม — backend ยังไม่รองรับ)
-  Future<void> syncYearsToDb(
+  /// คืนจำนวนแถวที่เปลี่ยนจริงในเครื่อง (0 = ไม่มีอะไรเปลี่ยน ไม่ต้องวาดแผนที่ใหม่)
+  Future<int> syncYearsToDb(
     Set<String?> years, {
     void Function(int saved)? onProgress,
     bool forceFull = false,
@@ -923,6 +928,15 @@ class ParcelService {
       throw Exception('ยังไม่ได้เข้าสู่ระบบ');
     }
     var done = 0;
+    var changes = 0;
+    // ป้ายเวลาเล็ก ๆ บนแผนที่ — นับเฉพาะเวลาซิงก์แปลง ไม่รวมจุดเสี่ยง
+    final timingSw = Stopwatch()..start();
+    var timingRows = 0;
+    plotSyncTiming.value = const PlotSyncTiming(
+      rows: 0,
+      elapsedMs: 0,
+      running: true,
+    );
     for (final y in years.whereType<String>()) {
       final lockKey = '$uid|$y';
       final previous = _seasonSync[lockKey];
@@ -934,16 +948,28 @@ class ParcelService {
         }
         final db = await PlotDb.open(uid, y);
         try {
-          await PlotSync(api).sync(
+          final result = await PlotSync(api).sync(
             db,
             y,
             forceFull: forceFull,
-            onProgress: (n) => onProgress?.call(done + n),
+            onProgress: (n) {
+              timingRows = done + n;
+              plotSyncTiming.value = PlotSyncTiming(
+                rows: timingRows,
+                elapsedMs: timingSw.elapsedMilliseconds,
+                running: true,
+              );
+              onProgress?.call(done + n);
+            },
           );
-          await _storeSeasonRisks(db, y);
-          // ตัวกรองออฟไลน์ที่สร้างระหว่างซิงก์อาจได้แปลงไม่ครบ — ล้างหลังจบเสมอ
-          await db.clearMeta(['filterIndex']);
-          _filterDotCache.remove('$uid|$y');
+          changes += result.changes;
+          // จุดเสี่ยงใช้แค่ทาสีตอนออฟไลน์ — ทำเบื้องหลัง ไม่หน่วงให้แผนที่ขึ้น
+          unawaited(_storeSeasonRisks(db, y));
+          // ตัวกรองออฟไลน์สร้างจากแปลงชุดเดิม — ล้างเฉพาะเมื่อแปลงเปลี่ยนจริง
+          if (result.changed) {
+            await db.clearMeta(['filterIndex']);
+            _filterDotCache.remove('$uid|$y');
+          }
           done += await db.count();
         } finally {
           await db.close();
@@ -952,10 +978,84 @@ class ParcelService {
       _seasonSync[lockKey] = run;
       try {
         await run;
+      } catch (_) {
+        timingSw.stop();
+        plotSyncTiming.value = null;
+        rethrow;
       } finally {
         if (identical(_seasonSync[lockKey], run)) _seasonSync.remove(lockKey);
       }
     }
+    timingSw.stop();
+    plotSyncTiming.value = PlotSyncTiming(
+      rows: done,
+      elapsedMs: timingSw.elapsedMilliseconds,
+      running: false,
+    );
+    return changes;
+  }
+
+  /// ล้างไฟล์ปีเก่าในเครื่อง (ไม่ได้เปิดเกิน 30 วัน / รวมเกิน 300 MB)
+  /// เก็บปีใน [keep] + 2 ปีล่าสุดไว้เสมอ — คืนรายชื่อปีที่ลบ
+  Future<List<String>> evictOldSeasons(Set<String> keep) async {
+    final uid = ParcelLocalStore.userScope;
+    if (uid == null) return const [];
+    try {
+      return await PlotDb.evictSeasons(uid, keep: keep);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// รายการแปลงที่ถูกลบของชาวไร่ในความดูแล — GET /plots/deleted (เจ้าหน้าที่)
+  Future<List<DeletedPlot>> fetchDeletedPlots({String? season}) async {
+    final api = _api;
+    if (!ApiConfig.enabled || api == null) {
+      throw Exception('ยังไม่เชื่อมต่อเซิร์ฟเวอร์');
+    }
+    final q = season == null || season.isEmpty
+        ? ''
+        : '?season=${Uri.encodeQueryComponent(season)}';
+    final http.Response res;
+    try {
+      res = await api.get('${ApiEndpoints.plotsDeleted}$q');
+    } on TransportException {
+      throw Exception('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้');
+    }
+    if (res.statusCode == 403) {
+      throw Exception('เฉพาะเจ้าหน้าที่ที่ดูแปลงที่ถูกลบได้');
+    }
+    if (res.statusCode != 200) {
+      throw Exception('โหลดรายการแปลงที่ถูกลบไม่สำเร็จ: ${_errorDetail(res)}');
+    }
+    return parseDeletedPlots(jsonDecode(res.body));
+  }
+
+  /// กู้คืนแปลง — POST /plots/:plotId/restore (เจ้าหน้าที่)
+  /// สำเร็จแล้วเขียนกลับเข้า cache/แผนที่ทันที (write-through) ทั้งหน้าเราและหน้าพี่เลี้ยง
+  /// ไม่สำเร็จโยน [PlotRestoreException] (409 = มีแปลงอื่นทับพื้นที่เดิม)
+  Future<Parcel> restorePlot(String id) async {
+    final api = _api;
+    if (!ApiConfig.enabled || api == null) {
+      throw const PlotRestoreException(0, 'ยังไม่เชื่อมต่อเซิร์ฟเวอร์');
+    }
+    final http.Response res;
+    try {
+      res = await api.postJson(ApiEndpoints.plotRestore(id), const {});
+    } on TransportException {
+      throw const PlotRestoreException(0, 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ ลองใหม่อีกครั้ง');
+    }
+    if (res.statusCode != 200) {
+      throw restoreErrorFrom(res.statusCode, res.body);
+    }
+    final json = jsonDecode(res.body);
+    if (json is! Map<String, dynamic>) {
+      throw const PlotRestoreException(0, 'คำตอบจากเซิร์ฟเวอร์ไม่ถูกต้อง');
+    }
+    await PlotCacheWriter.upsertDetail(json);
+    final parcel = Parcel.fromJson(json);
+    await cacheCreatedPlot(parcel);
+    return parcel;
   }
 
   /// จุดเสี่ยงของปีนี้เก็บไว้ทาสีตอนไม่มีเน็ต — ไม่ขอรูปสรุปจากเซิร์ฟเวอร์แล้ว
@@ -970,7 +1070,12 @@ class ParcelService {
         north: box.n,
         years: {season},
       );
-      if (risks.isNotEmpty) await db.setMeta('risks', jsonEncode(risks));
+      if (risks.isEmpty) return;
+      final encoded = jsonEncode(risks);
+      // ไม่เปลี่ยน → ไม่ต้องเขียนและไม่ต้องแจ้งแผนที่วาดใหม่
+      if (await db.getMeta('risks') == encoded) return;
+      await db.setMeta('risks', encoded);
+      bumpPlotStoreRevision();
     } catch (_) {}
   }
 
@@ -2081,9 +2186,10 @@ class ParcelService {
         if (res.statusCode >= 300) {
           throw Exception('บันทึกแปลงไม่สำเร็จ: ${_errorDetail(res)}');
         }
-        final created = Parcel.fromJson(
-          jsonDecode(res.body) as Map<String, dynamic>,
-        );
+        final createdJson = jsonDecode(res.body) as Map<String, dynamic>;
+        final created = Parcel.fromJson(createdJson);
+        // write-through: ขึ้นแผนที่แปลงทั้งหมดทันที (แปลงรออนุมัติไม่ขึ้น)
+        await PlotCacheWriter.upsertDetail(createdJson);
         // แปลงขึ้น server แล้ว — ต่อด้วยรูปปก (พลาดไม่ throw แค่เตือน+คิวไว้)
         _photoNotice = await _uploadPlotPhoto(created.id, photos);
         return created;
@@ -2196,7 +2302,9 @@ class ParcelService {
     if (res.statusCode == 200) {
       final j = jsonDecode(res.body);
       unawaited(
-        patchLocalPlotMeta(
+        _cacheEdited(
+          j,
+          () => patchLocalPlotMeta(
           id,
           rootNo: rootNo,
           sequenceNo: sequenceNo,
@@ -2214,6 +2322,7 @@ class ParcelService {
           lossRai: lossRai,
           targetYield: targetYield,
           note: note,
+          ),
         ),
       );
       return j is Map<String, dynamic> ? PlotDetail.of(j) : null;
@@ -2232,7 +2341,9 @@ class ParcelService {
           if (res.statusCode == 200) {
             final j2 = jsonDecode(res.body);
             unawaited(
-              patchLocalPlotMeta(
+              _cacheEdited(
+                j2,
+                () => patchLocalPlotMeta(
                 id,
                 rootNo: rootNo,
                 sequenceNo: sequenceNo,
@@ -2250,6 +2361,7 @@ class ParcelService {
                 lossRai: lossRai,
                 targetYield: targetYield,
                 note: note,
+                ),
               ),
             );
             return j2 is Map<String, dynamic> ? PlotDetail.of(j2) : null;
@@ -2261,7 +2373,24 @@ class ParcelService {
         throw const PendingEditQueued();
       }
     }
+    // แปลงถูกลบไปแล้ว (soft delete) — บอกผู้ใช้ชัด ๆ และเอาออกจากแผนที่ในเครื่อง
+    if (res.statusCode == 410) {
+      unawaited(PlotCacheWriter.removePlot(id));
+      throw const PlotGoneException();
+    }
     throw Exception('บันทึกไม่สำเร็จ: ${_errorDetail(res)}');
+  }
+
+  /// write-through หลังแก้แปลงสำเร็จ — detail มีขอบแปลงครบ → เขียนทั้งแถว
+  /// (ย้ายปี/ย้ายขอบก็ตามทัน) ไม่งั้นแก้เฉพาะคอลัมน์ meta แบบเดิม
+  Future<void> _cacheEdited(
+    Object? detail,
+    Future<void> Function() fallback,
+  ) async {
+    if (detail is Map<String, dynamic> && detail['points'] is List) {
+      if (await PlotCacheWriter.upsertDetail(detail)) return;
+    }
+    await fallback();
   }
 
   /// ลบแปลงของชาวไร่เจ้าของ - DELETE /plots/:id
@@ -2276,7 +2405,13 @@ class ParcelService {
     } on TransportException {
       throw Exception('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้');
     }
-    if (res.statusCode == 204 || res.statusCode == 200) return;
+    if (res.statusCode == 204 ||
+        res.statusCode == 200 ||
+        res.statusCode == 410) {
+      // write-through: soft delete แล้วเอาออกจากแผนที่/ cache ทันที
+      await PlotCacheWriter.removePlot(id);
+      return;
+    }
     if (res.statusCode == 409) throw Exception('ข้อมูลถูกแก้จากที่อื่นแล้ว');
     if (res.statusCode == 403) {
       throw Exception('เฉพาะชาวไร่เจ้าของแปลงที่ลบได้');

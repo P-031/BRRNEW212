@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import 'package:brr/features/all_areas_map/data/area_db.dart';
+import 'package:brr/features/all_areas_map/data/local_plot_cache.dart';
 import 'package:brr/features/all_areas_map/data/area_map_service.dart';
 import 'package:brr/features/all_areas_map/data/area_parse_worker.dart';
 import 'package:brr/features/all_areas_map/data/area_row.dart';
@@ -374,6 +375,8 @@ class AllAreasMapViewModel extends ChangeNotifier {
             {'id': y.id, 'name': y.name, 'setActive': y.active ? 'Y' : 'N'},
         ]),
       );
+      // แปลงที่สร้าง/กู้คืนตอนยังไม่รู้ id ปี — รู้แล้วเขียนลง cache ให้ขึ้นแผนที่
+      if (await flushPendingCreatedPlots() > 0) tileRevision++;
     } catch (e) {
       final cached = _decodeList(await db.getMeta('years'));
       if (cached.isEmpty) rethrow;

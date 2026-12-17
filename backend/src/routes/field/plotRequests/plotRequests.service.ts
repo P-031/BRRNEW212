@@ -199,7 +199,11 @@ export async function decidePlotRequest(user: AuthUser, requestId: string, body:
         const link = await findCare(tx, user.id, farmerId);
         if (!link) throw new HttpError(400, "ชาวไร่คนนี้ไม่อยู่ในความดูแล");
       }
-      if (farmerId && farmerId !== existing.plot.farmerId) {
+      // เปลี่ยนเจ้าของ หรือเปลี่ยนปีการผลิต: เขียน tombstone ของเจ้าของเดิม/ปีเดิม
+      // ให้เครื่องที่ถือชุดข้อมูลเดิมลบแปลงนี้ออก (ฝั่งอ่านตัด id ที่ยังมองเห็นอยู่ออกเองใน deletedSince / sync)
+      const movedFarmer = farmerId !== undefined && farmerId !== existing.plot.farmerId;
+      const movedSeason = year !== undefined && year !== existing.plot.season;
+      if (movedFarmer || movedSeason) {
         await rememberPreviousFarmer(tx, {
           id: existing.plotId,
           farmerId: existing.plot.farmerId,

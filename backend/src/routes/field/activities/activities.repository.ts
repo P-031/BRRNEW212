@@ -8,7 +8,7 @@ export function listPage(
   limit: number,
 ) {
   const where: Prisma.PlotActivityWhereInput = {
-    plot: { farmerId: { in: farmerIds } },
+    plot: { farmerId: { in: farmerIds }, deletedAt: null },
     ...(cursor
       ? {
           OR: [
@@ -58,7 +58,7 @@ export function create(
 
 export function setPlantedAt(tx: Tx, plotId: string, version: number, plantedAt: Date) {
   return tx.plot.updateMany({
-    where: { id: plotId, version },
+    where: { id: plotId, version, deletedAt: null },
     data: { plantedAt, version: { increment: 1 } },
   });
 }

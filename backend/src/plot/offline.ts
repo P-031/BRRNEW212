@@ -8,8 +8,11 @@ export const clientId = z.string().uuid();
 
 export const baseVersion = z.number().int().positive();
 
-/** A sync page starts this far before the request so writes still committing are not skipped. */
-export const syncOverlapMs = 10_000;
+/**
+ * A sync page starts this far before the request so writes still committing are not skipped.
+ * ต้องมากกว่า timeout ของ boundaryTx (20 วิ) เพราะ @updatedAt ตั้งตอนสั่ง ไม่ใช่ตอน commit
+ */
+export const syncOverlapMs = 30_000;
 
 /** Optional on delete. Without it the delete wins over any edit. */
 export function versionQuery(value: unknown): number | undefined {

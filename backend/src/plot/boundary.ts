@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import type { LatLng } from "./area";
 import { ringFromGeoJson } from "./geojsonRing";
+import { livePlotSql } from "./live";
 import { prisma } from "../db/prisma";
 
 type Db = Pick<typeof prisma, "$executeRaw" | "$queryRaw">;
@@ -109,6 +110,14 @@ export async function readBoundaries(plotIds: string[]): Promise<Map<string, Lat
   return new Map(rows.map((row) => [row.id, ringFromGeoJson(row.geojson)]));
 }
 
+/** อ่านขอบแปลงภายในทรานแซกชัน (ใช้ตอนกู้คืน) — ไม่กรอง deletedAt เพราะต้องอ่านแปลงที่ถูกลบได้ */
+export async function readBoundaryIn(db: Db, plotId: string): Promise<LatLng[]> {
+  const rows = await db.$queryRaw<Array<{ geojson: string | null }>>`
+    SELECT ST_AsGeoJSON(boundary) AS geojson FROM "Plot" WHERE id = ${plotId}
+  `;
+  return ringFromGeoJson(rows[0]?.geojson ?? null);
+}
+
 /** Held until the transaction ends. */
 export async function lockBoundaries(db: Db): Promise<void> {
   await db.$executeRaw`SELECT pg_advisory_xact_lock(${boundaryLockKey}::bigint)`;
@@ -121,7 +130,8 @@ export async function isValidRing(db: Db, ring: LatLng[]): Promise<boolean> {
   return rows[0]?.valid === true;
 }
 
-/** Every plot of any farmer that shares ground with the ring, with the shared area in square metres. */
+/** Every live (not soft-deleted) plot of any farmer that shares ground with the ring, with the shared area in square metres.
+ *  ไม่กรอง published เพราะแปลงรออนุมัติก็ต้องกันทับ */
 export async function overlappingPlots(
   db: Db,
   ring: LatLng[],
@@ -134,6 +144,7 @@ export async function overlappingPlots(
            ST_Area(ST_Intersection(ST_MakeValid(p.boundary), drawn.geom)::geography) AS "overlapSqm"
     FROM "Plot" p, drawn
     WHERE p.season = ${season}
+      AND ${livePlotSql}
       AND p.boundary && drawn.geom
       AND ST_Intersects(p.boundary, drawn.geom)
       AND p.id <> ${excludePlotId ?? ""}
@@ -200,6 +211,7 @@ export async function plotsOutline(
       : Prisma.empty;
   const whereSql = Prisma.sql`
     WHERE p.published = true
+      AND ${livePlotSql}
       AND p.boundary IS NOT NULL
       AND p.boundary && ST_MakeEnvelope(
         ${box.west}::float8, ${box.south}::float8, ${box.east}::float8, ${box.north}::float8, 4326
@@ -290,6 +302,7 @@ export async function riskTypesInBox(
     FROM "Plot" p
     JOIN "RiskPoint" r ON r."plotId" = p.id
     WHERE p.published = true
+      AND ${livePlotSql}
       AND p.boundary && ST_MakeEnvelope(
         ${box.west}::float8, ${box.south}::float8, ${box.east}::float8, ${box.north}::float8, 4326
       )
@@ -320,6 +333,7 @@ export async function countPlotsInBox(
     SELECT COUNT(*)::int AS count
     FROM "Plot" p
     WHERE p.published = true
+      AND ${livePlotSql}
       ${farmerSql}
       ${yearSql}
       AND p.boundary && ST_MakeEnvelope(
@@ -357,7 +371,7 @@ return prisma.$queryRaw<MapPlotRow[]>`
          ST_AsGeoJSON(ST_SimplifyPreserveTopology(p.boundary, ${tolerance}::float8)) AS outline
   FROM "Plot" p
   JOIN "User" u ON u.id = p."farmerId"
-  WHERE p.published = true
+  WHERE p.published = true AND ${livePlotSql}
       ${farmerSql}
     ${yearSql}
     AND p.boundary && ST_MakeEnvelope(
@@ -377,6 +391,7 @@ export async function seasonBounds(farmerIds: string[] | null, season: string): 
            MAX(ST_XMax(p.boundary)) AS east, MAX(ST_YMax(p.boundary)) AS north
     FROM "Plot" p
     WHERE p.published = true
+      AND ${livePlotSql}
       AND p.boundary IS NOT NULL
       AND p.season = ${season}
       ${farmerSql}
@@ -419,6 +434,7 @@ export async function plotsChangedSince(
     FROM "Plot" p
     JOIN "User" u ON u.id = p."farmerId"
     WHERE p.published = true
+      AND ${livePlotSql}
       AND p.season = ${season}
       ${farmerSql} 
       ${sinceSql}

@@ -19,6 +19,7 @@ import 'package:brr/features/all_areas_map/viewmodels/all_areas_map_viewmodel.da
 import 'package:brr/features/map/data/location_service.dart';
 import 'package:brr/features/map/data/parcel_service.dart';
 import 'package:brr/features/map/models/parcel.dart';
+import 'package:brr/features/map/viewmodels/deleted_plots_viewmodel.dart';
 import 'package:brr/features/map/viewmodels/drafts_viewmodel.dart';
 import 'package:brr/features/map/viewmodels/failed_edits_viewmodel.dart';
 import 'package:brr/features/map/viewmodels/map_viewmodel.dart';
@@ -61,6 +62,9 @@ MapViewModel createMapViewModel(
 
 DraftsViewModel createDraftsViewModel(BuildContext context) =>
     DraftsViewModel.forApi(context.read<ApiClient>());
+
+DeletedPlotsViewModel createDeletedPlotsViewModel(BuildContext context) =>
+    DeletedPlotsViewModel.forApi(context.read<ApiClient>());
 
 FailedEditsViewModel createFailedEditsViewModel(BuildContext context) =>
     FailedEditsViewModel.forApi(context.read<ApiClient>());

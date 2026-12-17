@@ -12,6 +12,7 @@ import { loadChanges } from "./sync.repository";
  * Everything the caller may read that changed after `since`. Leave `since` out for a full copy.
  * Records can come back more than once; apply them by id and keep the higher version.
  * A deleted plot takes its yields and tasks with it.
+ * A restored plot comes back in plots, and all its yields, tasks and activities are sent again.
  */
 export async function syncSince(user: AuthUser, query: unknown) {
   const started = Date.now();

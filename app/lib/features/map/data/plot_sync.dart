@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../../core/config/api_endpoints.dart';
 import '../../../core/services/api_client.dart';
+import 'plot_cache_policy.dart';
 import 'plot_db.dart';
 import 'plot_record.dart';
 
@@ -121,14 +122,15 @@ class PlotSync {
   /// [forceFull] โหลดใหม่ทั้งปีลงตารางพัก แล้วสลับเมื่อครบ
   /// [onProgress] ส่งจำนวนแปลงที่บันทึกแล้วในรอบนี้
   /// [onBounds] เรียกครั้งเดียวเมื่อ server บอกกรอบของทั้งปี (หน้าแรก)
-  Future<void> sync(
+  /// คืน [PlotSyncResult] — changes = 0 แปลว่าไม่มีอะไรเปลี่ยน แผนที่ไม่ต้องล้างรูปช่อง
+  Future<PlotSyncResult> sync(
     PlotDb db,
     String season, {
     bool forceFull = false,
     void Function(int saved)? onProgress,
     void Function(SeasonBox box)? onBounds,
-  }) async {
-    await db.locked(
+  }) {
+    return db.locked(
       () => _syncLocked(
         db,
         season,
@@ -139,13 +141,17 @@ class PlotSync {
     );
   }
 
-  Future<void> _syncLocked(
+  Future<PlotSyncResult> _syncLocked(
     PlotDb db,
     String season, {
     required bool forceFull,
     void Function(int saved)? onProgress,
     void Function(SeasonBox box)? onBounds,
   }) async {
+    final totalSw = Stopwatch()..start();
+    final fetchSw = Stopwatch();
+    final dbSw = Stopwatch();
+    var pages = 0;
     final syncedAt = await db.getMeta('syncedAt');
     final storedVersion = await db.getMeta('payloadVersion');
     // สำเนาที่โหลดก่อน backend ส่ง meta → โหลดใหม่ทั้งปีหนึ่งครั้ง
@@ -168,12 +174,21 @@ class PlotSync {
     }
 
     final liveCount = await db.count();
-    final useStaging = liveCount > 0 && (refreshAll || syncedAt != null);
+    // ตารางพักใช้กับ "โหลดใหม่ทั้งปี" (แผนที่ยังอ่านชุดเดิมได้ระหว่างโหลด)
+    // และ "โหลดครั้งแรกตอนเครื่องยังว่าง" — plot_next ไม่มี index รอง
+    // เขียนทีละแถวจึงไม่ต้องอัปเดต index แล้วค่อยสร้างครั้งเดียวตอนสลับตาราง
+    // ซิงก์ส่วนต่างเขียนลงตาราง plot ตรง ๆ ทีละหน้า — เดิมคัดลอกทั้งตาราง
+    // (INSERT INTO plot_next SELECT * FROM plot) ทุกครั้ง แม้เปลี่ยนแค่ไม่กี่แปลง
+    // โหลดครั้งแรกที่ค้างกลางทาง (รุ่นก่อนเขียนลง plot ตรง ๆ และมี cursor ค้าง)
+    // ยังเขียนต่อใน plot ตามเดิม ไม่ทิ้งหน้าที่บันทึกไปแล้ว
+    final freshEmpty =
+        liveCount == 0 &&
+        syncedAt == null &&
+        await db.getMeta('cursorSince') == null;
+    final useStaging = (liveCount > 0 && refreshAll) || freshEmpty;
     if (useStaging && !resumeStaging) {
-      // โหลดใหม่ทั้งก้อนเริ่มจากตารางว่าง แล้วค่อยตัดแปลงที่เซิร์ฟเวอร์ไม่ส่งมา
-      // โหลดเฉพาะส่วนที่เปลี่ยนคัดลอกชุดเดิมก่อน แล้วทับเฉพาะแถวที่เปลี่ยน
-      await db.beginStaging(copyCurrent: !refreshAll && syncedAt != null);
-      if (refreshAll) await db.clearSeen();
+      await db.beginStaging(copyCurrent: false);
+      await db.clearSeen();
     } else if (!useStaging && !resumeStaging) {
       await db.clearMeta(['syncTarget']);
     }
@@ -190,6 +205,7 @@ class PlotSync {
         ? null
         : await db.getMeta('pendingSyncedAt');
     var saved = 0;
+    var changes = 0;
     var boundsSent = false;
     final fullReload = since == null;
 
@@ -198,7 +214,10 @@ class PlotSync {
     Future<Map<String, Object?>>? pending = _fetchPage(season, since, afterId);
     try {
       while (pending != null) {
+        fetchSw.start();
         final page = await pending;
+        fetchSw.stop();
+        pages++;
         pending = null;
 
         final hasMore = page['hasMore'] == true;
@@ -223,30 +242,43 @@ class PlotSync {
           }
         }
 
-        final rows = <Map<String, Object?>>[
-          for (final r in page['rows'] as List)
-            Map<String, Object?>.from(r as Map),
-        ];
+        // แถวถูกแพ็กเป็น Map<String, Object?> ใน isolate แล้ว — ใช้ต่อตรง ๆ
+        // ไม่ต้องคัดลอก Map ใหม่ทุกแถว (40,000–100,000 ก้อนต่อการโหลดทั้งปี)
+        final packedRows = page['rows'];
+        final rows = packedRows is List<Map<String, Object?>>
+            ? packedRows
+            : <Map<String, Object?>>[
+                for (final r in packedRows as List)
+                  r is Map<String, Object?>
+                      ? r
+                      : Map<String, Object?>.from(r as Map),
+              ];
         final deleted = <String>[
           for (final d in page['deleted'] as List) d as String,
         ];
-        await db.insertRows(rows, table: table);
-        await db.deleteIds(deleted, table: table);
-        if (fullReload) {
-          await db.markSeen([for (final r in rows) r['id'] as String]);
-        }
+        newSyncedAt ??= page['syncedAt'] as String?;
+        // ลบก่อนเขียน + บันทึก cursor ในทรานแซกชันเดียวกัน (ข้อมูลกับ cursor ไม่หลุดกัน)
+        dbSw.start();
+        changes += await db.applyPage(
+          table,
+          rows: rows,
+          deleted: deleted,
+          // ตารางพักเริ่มว่างและถูกสลับแทน plot ทั้งชุดตอนจบ — ไม่ต้องจำ seen
+          markSeen: fullReload && !writingStaging,
+          skipUnchanged: !writingStaging,
+          meta: {
+            if (more) 'cursorSince': nextSince,
+            if (more) 'cursorAfterId': nextAfterId,
+            if (more && newSyncedAt != null) 'pendingSyncedAt': newSyncedAt,
+          },
+        );
+        dbSw.stop();
         saved += rows.length;
         onProgress?.call(saved);
 
-        newSyncedAt ??= page['syncedAt'] as String?;
         if (more) {
           since = nextSince;
           afterId = nextAfterId;
-          await db.setMeta('cursorSince', since);
-          await db.setMeta('cursorAfterId', afterId);
-          if (newSyncedAt != null) {
-            await db.setMeta('pendingSyncedAt', newSyncedAt);
-          }
         }
       }
     } catch (_) {
@@ -254,20 +286,43 @@ class PlotSync {
       rethrow;
     }
 
-    if (fullReload) {
+    if (fullReload && !writingStaging) {
       // รอบนี้ได้ทุกแปลงจากเซิร์ฟเวอร์แล้ว — ตัดแปลงที่ไม่มีในเซิร์ฟเวอร์ออก
       // (รายการ deleted ไม่ถูกส่งเมื่อ since ว่าง)
-      await db.deleteUnseen(table: table);
+      // ตารางพักไม่ต้องทำ: ในนั้นมีเฉพาะแปลงที่เซิร์ฟเวอร์ส่งมารอบนี้
+      changes += await db.deleteUnseen(table: table);
       await db.clearSeen();
     }
     if (writingStaging) {
       await db.commitStaging();
-    } else {
+      changes = changes == 0 ? 1 : changes;
+    } else if (changes > 0) {
+      // bump เฉพาะเมื่อมีแถวเปลี่ยนจริง — ไม่งั้นแผนที่ล้างรูปช่องทั้งจอเปล่า ๆ
       await db.bumpGen();
     }
     await db.setMeta('season', season);
     if (newSyncedAt != null) await db.setMeta('syncedAt', newSyncedAt);
     await db.setMeta('payloadVersion', plotPayloadVersion);
     await db.clearMeta(['cursorSince', 'cursorAfterId', 'pendingSyncedAt']);
+    totalSw.stop();
+    final elapsedMs = totalSw.elapsedMilliseconds;
+    final fetchWaitMs = fetchSw.elapsedMilliseconds;
+    final dbMs = dbSw.elapsedMilliseconds;
+    if (kDebugMode) {
+      String sec(int ms) => (ms / 1000).toStringAsFixed(2);
+      debugPrint(
+        '[PlotSync] $season (${fullReload ? 'full' : 'delta'}) '
+        'pages=$pages rows=$saved staging=$writingStaging '
+        'total=${sec(elapsedMs)}s (waitFetch=${sec(fetchWaitMs)}s, db=${sec(dbMs)}s)',
+      );
+    }
+    return PlotSyncResult(
+      saved: saved,
+      changes: changes,
+      elapsedMs: elapsedMs,
+      fetchWaitMs: fetchWaitMs,
+      dbMs: dbMs,
+      pages: pages,
+    );
   }
 }

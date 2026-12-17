@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:latlong2/latlong.dart';
 
+import 'package:brr/features/all_areas_map/data/local_plot_cache.dart';
 import 'package:brr/core/services/api_client.dart';
 import 'package:brr/features/auth/models/user_profile.dart';
 import 'package:brr/features/map/data/parcel_local_store.dart';
@@ -284,6 +285,8 @@ class DraftsViewModel extends ChangeNotifier {
     _photoNotice = null;
     try {
       final created = await create(source.points);
+      // ใส่ลง cache หน้าแปลงทั้งหมด (ตัวช่วยข้ามร่าง/รออนุมัติให้เอง)
+      await cacheCreatedPlot(created);
       // ข้อความเตือนส่งรูปปกไม่สำเร็จ (แปลงขึ้นแล้ว) — view โชว์เป็นรายละเอียด
       _photoNotice = _service.takePhotoNotice();
       if (confirm && created.isDraft) {

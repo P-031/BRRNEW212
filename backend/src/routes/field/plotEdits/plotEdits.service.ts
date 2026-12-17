@@ -1,24 +1,37 @@
-import { lockBoundaries, writeBoundary } from "../../../plot/boundary";
+import { lockBoundaries, readBoundaryIn, writeBoundary } from "../../../plot/boundary";
+import { restoreOverlapMessage } from "../../../plot/live";
 import { HttpError } from "../../../http/http";
 import { refuseDeleted, versionConflict, versionQuery, wasDeletedBy } from "../../../plot/offline";
 import { blockingOverlaps } from "../../../plot/overlap";
-import { ownedPlot, requireFarmer, toDetail, visiblePlot } from "../../../plot/plotAccess";
+import {
+  farmerIdsForList,
+  mayEditPlot,
+  ownedPlot,
+  requireFarmer,
+  requireOfficer,
+  toDetail,
+  visiblePlot,
+} from "../../../plot/plotAccess";
 import { pickSeason } from "../../../plot/plotSeason";
 import { areaFields } from "../../../plot/serialize";
 import { measureSurvey } from "../../../plot/survey";
 import type { AuthUser } from "../../../auth/types";
 import { savePhoto } from "../../../http/upload";
-import { field } from "../shared/common";
+import { field, queryText } from "../shared/common";
 import { transaction } from "../shared/db";
 import {
   createPlot,
   createSurvey,
-  deleteMany,
   findForDelete,
   findOwner,
+  forgetDeleted,
+  listDeleted,
   overlaps,
+  overlapsIn,
   rememberDeleted,
+  restore,
   setPhoto,
+  softDelete,
   updateFields,
 } from "./plotEdits.repository";
 import {
@@ -38,6 +51,15 @@ import { created, noContent, ok } from "../shared/reply";
 import { forgetPlotDetail } from "../plots/plotDetailCache";
 import { forgetPlotList } from "../plots/plotListCache";
 import { forgetYearCounts } from "../plots/yearCountsCache";
+import { forgetPlotOutlines } from "../plots/plots.service";
+
+const deletedError = () => new HttpError(410, "แปลงนี้ถูกลบไปแล้ว", { code: "DELETED" });
+
+/** แปลงถูกลบ (soft) และผู้เรียกมีสิทธิ์กับแปลงนี้ → 410 ให้แอปย้ายงานในคิวไป "รายการแก้ไม่สำเร็จ" */
+async function refuseSoftDeleted(user: AuthUser, plotId: string): Promise<void> {
+  const plot = await findForDelete(plotId);
+  if (plot?.deletedAt && (await mayEditPlot(user, plot.farmerId))) throw deletedError();
+}
 
 /** Same checks as saving, without saving. Lets the app warn while the farmer is still in the field. */
 export async function checkOverlap(user: AuthUser, body: unknown) {
@@ -78,6 +100,8 @@ export async function createParcel(user: AuthUser, body: unknown) {
   const existing = await findOwner(plotId);
   if (existing) {
     if (existing.farmerId !== farmerId) throw new HttpError(409, "รหัสแปลงนี้ถูกใช้แล้ว");
+    // ส่งซ้ำจากคิวออฟไลน์หลังแปลงถูกลบไปแล้ว — ห้ามคืนแปลงนั้นเหมือนสร้างสำเร็จ
+    if (existing.deletedAt) throw deletedError();
     return ok(await toDetail(await visiblePlot(user, plotId)));
   }
   await refuseDeleted("PLOT", plotId);
@@ -153,6 +177,7 @@ export async function createParcel(user: AuthUser, body: unknown) {
 }
 
 export async function updateParcel(user: AuthUser, plotId: string, body: unknown) {
+  await refuseSoftDeleted(user, plotId);
   const plot = await visiblePlot(user, plotId);
   const input = updatePlotBody.parse(body);
   const season = pickSeason(input.season, input.productionYear);
@@ -197,6 +222,10 @@ export async function updateParcel(user: AuthUser, plotId: string, body: unknown
       version: { increment: 1 },
     });
     if (updated.count === 0) return false;
+    // ย้ายปีการผลิต: tombstone ของปีเดิม ให้เครื่องที่ถือปีเดิมลบแปลงนี้ออก
+    if (season !== undefined && season !== plot.season) {
+      await rememberDeleted(tx, { plotId, farmerId: plot.farmerId, season: plot.season });
+    }
     if (survey && measured) {
       await assertFits(tx, measured, plot.farmerId, season ?? plot.season, plotId);
       await writeBoundary(tx, plotId, measured.ring);
@@ -210,6 +239,7 @@ export async function updateParcel(user: AuthUser, plotId: string, body: unknown
   await forgetPlotDetail(plotId);
   if (plot.published) await forgetPlotList();
   if (plot.published && season !== undefined && season !== plot.season) await forgetYearCounts();
+  if (plot.published && measured) forgetPlotOutlines();
   return ok(detail);
 }
 
@@ -223,19 +253,85 @@ export async function deleteParcel(user: AuthUser, plotId: string, query: unknow
     throw new HttpError(404, "ไม่พบแปลง");
   }
 
+  // ลบซ้ำจากคิวออฟไลน์ (ถูกลบแบบ soft ไปแล้ว)
+  if (plot.deletedAt) return noContent();
+
   const removed = await transaction(async (tx) => {
-    const result = await deleteMany(tx, plotId, version);
+    const result = await softDelete(tx, plotId, version, user.id);
     if (result.count === 0) return false;
     await rememberDeleted(tx, { plotId, farmerId: user.id, season: plot.season });
     return true;
   });
-  if (!removed) throw versionConflict(await toDetail(await visiblePlot(user, plotId)));
+  if (!removed) {
+    const current = await findForDelete(plotId);
+    if (current?.deletedAt) return noContent();
+    throw versionConflict(await toDetail(await visiblePlot(user, plotId)));
+  }
+  await forgetPlotCaches(plotId, plot.published);
+  return noContent();
+}
+
+async function forgetPlotCaches(plotId: string, published: boolean) {
   await forgetPlotDetail(plotId);
-  if (plot.published) {
+  if (published) {
     await forgetPlotList();
     await forgetYearCounts();
+    forgetPlotOutlines();
   }
-  return noContent();
+}
+
+/**
+ * POST /plots/:plotId/restore — กู้คืนแปลงที่ถูกลบ (soft) เฉพาะเจ้าหน้าที่ที่ดูแลชาวไร่เจ้าของแปลง
+ * ทำในทรานแซกชันเดียว: ล็อกขอบแปลง → เช็กทับแปลงที่ยังมีชีวิต → ล้าง deletedAt → ลบ tombstone
+ * กู้ซ้ำ (แปลงยังไม่ถูกลบ) ตอบ 200 พร้อมรายละเอียดปัจจุบัน
+ */
+export async function restoreParcel(user: AuthUser, plotId: string) {
+  requireOfficer(user, "เฉพาะเจ้าหน้าที่ที่กู้คืนแปลงได้");
+  const plot = await findForDelete(plotId);
+  if (!plot || !(await mayEditPlot(user, plot.farmerId))) throw new HttpError(404, "ไม่พบแปลง");
+  if (!plot.deletedAt) return ok(await toDetail(await visiblePlot(user, plotId)));
+  if (plot.season) await assertSeason(plot.season);
+
+  const restored = await transaction(async (tx) => {
+    await lockBoundaries(tx);
+    const ring = await readBoundaryIn(tx, plotId);
+    if (ring.length >= 3) {
+      const rows = await overlapsIn(tx, ring, plot.season, plotId);
+      const conflicts = blockingOverlaps(rows, plot.areaSqm, plot.farmerId);
+      if (conflicts.length > 0) {
+        throw new HttpError(409, restoreOverlapMessage, { code: "PLOT_OVERLAP", conflicts });
+      }
+    }
+    const result = await restore(tx, plotId);
+    if (result.count === 0) return false;
+    await forgetDeleted(tx, plotId);
+    return true;
+  }, boundaryTx);
+
+  if (restored) await forgetPlotCaches(plotId, plot.published);
+  return ok(await toDetail(await visiblePlot(user, plotId)));
+}
+
+/** GET /plots/deleted — รายการแปลงที่ถูกลบของชาวไร่ในความดูแล (เจ้าหน้าที่เท่านั้น) */
+export async function listDeletedParcels(user: AuthUser, query: unknown) {
+  requireOfficer(user, "เฉพาะเจ้าหน้าที่ที่ดูแปลงที่ถูกลบได้");
+  const farmerIds = await farmerIdsForList(user, queryText(field(query, "farmerId")));
+  if (farmerIds.length === 0) return ok({ items: [] });
+  const season = queryText(field(query, "season"));
+  const rows = await listDeleted(farmerIds, season, 200);
+  return ok({
+    items: rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      season: row.season,
+      areaSqm: row.areaSqm,
+      published: row.published,
+      farmer: { id: row.farmer.id, username: row.farmer.username, displayName: row.farmer.displayName },
+      deletedAt: row.deletedAt?.toISOString() ?? null,
+      deletedBy: row.deletedBy,
+      version: row.version,
+    })),
+  });
 }
 
 export async function saveParcelPhoto(user: AuthUser, plotId: string, file: Express.Multer.File | undefined) {

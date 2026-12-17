@@ -240,6 +240,11 @@ export async function listPlotRisks(user: AuthUser, query: unknown) {
 
 const outlineCache = new Map<string, { at: number; body: { count: number; parts: { type: string; rings: { latitude: number; longitude: number }[][] }[] } }>();
 
+/** ล้างรูปสรุปที่จำไว้ทั้งหมด — เรียกตอนลบ / กู้คืน / แก้ขอบแปลงที่เผยแพร่แล้ว */
+export function forgetPlotOutlines(): void {
+  outlineCache.clear();
+}
+
 /** จำนวนกรอบที่จำไว้สูงสุด — เกินแล้วทิ้งกรอบที่ไม่ได้ใช้นานสุด (LRU) */
 const outlineCacheMax = 200;
 

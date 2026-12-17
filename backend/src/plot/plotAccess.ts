@@ -2,6 +2,7 @@ import type { Prisma } from "@prisma/client";
 import { readBoundary } from "./boundary";
 import { HttpError } from "../http/http";
 import { prisma } from "../db/prisma";
+import { livePlot } from "./live";
 import { hideContact, type PlotScope } from "./plotScope";
 import { plotDetail } from "./serialize";
 import type { AuthUser } from "../auth/types";
@@ -70,9 +71,9 @@ export async function farmerIdsForList(user: AuthUser, requestedFarmerId: string
   return [requestedFarmerId];
 }
 
-/** โหลดแถวแปลงทั้งก้อนสำหรับหน้ารายละเอียด — ไม่เช็กสิทธิ์ */
+/** โหลดแถวแปลงทั้งก้อนสำหรับหน้ารายละเอียด — ไม่เช็กสิทธิ์ (แปลงที่ถูกลบแล้วถือว่าไม่พบ) */
 export function loadPlotForDetail(plotId: string): Promise<PlotSummaryRow | null> {
-  return prisma.plot.findUnique({ where: { id: plotId }, select: summarySelect });
+  return prisma.plot.findFirst({ where: { id: plotId, ...livePlot }, select: summarySelect });
 }
 
 /** แก้แปลงนี้ได้ไหม — ชาวไร่เจ้าของแปลง หรือนักส่งเสริมที่ดูแลชาวไร่คนนั้น */
@@ -90,8 +91,8 @@ async function canEditPlot(user: AuthUser, farmerId: string): Promise<boolean> {
 
 /** ใช้กับ route ที่แก้ข้อมูล — เห็นเฉพาะแปลงที่แก้ได้ (เหมือนเดิม) */
 export async function visiblePlot(user: AuthUser, plotId: string): Promise<PlotSummaryRow> {
-  const plot = await prisma.plot.findUnique({
-    where: { id: plotId },
+  const plot = await prisma.plot.findFirst({
+    where: { id: plotId, ...livePlot },
     select: summarySelect,
   });
   if (!plot || !(await canEditPlot(user, plot.farmerId))) throw new HttpError(404, "ไม่พบแปลง");
@@ -106,7 +107,7 @@ export async function viewablePlot(
   user: AuthUser,
   plotId: string,
 ): Promise<{ plot: PublicPlotRow; canEdit: boolean }> {
-  const row = await prisma.plot.findUnique({ where: { id: plotId }, select: summarySelect });
+  const row = await prisma.plot.findFirst({ where: { id: plotId, ...livePlot }, select: summarySelect });
   if (!row) throw new HttpError(404, "ไม่พบแปลง");
   const canEdit = await canEditPlot(user, row.farmerId);
   return { plot: canEdit ? row : hideContact(row), canEdit };
@@ -131,13 +132,17 @@ export async function editableFarmerIds(user: AuthUser): Promise<Set<string>> {
   return new Set(await farmerIdsForList(user, undefined));
 }
 
+export function requireOfficer(user: AuthUser, message = "เฉพาะเจ้าหน้าที่ที่ทำรายการนี้ได้"): void {
+  if (user.role !== "OFFICER") throw new HttpError(403, message);
+}
+
 export function requireFarmer(user: AuthUser): void {
   if (user.role !== "FARMER") throw new HttpError(403, "เฉพาะชาวไร่ที่แก้ข้อมูลได้");
 }
 
 export async function ownedPlot(user: AuthUser, plotId: string) {
   requireFarmer(user);
-  const plot = await prisma.plot.findUnique({ where: { id: plotId } });
+  const plot = await prisma.plot.findFirst({ where: { id: plotId, ...livePlot } });
   if (!plot || plot.farmerId !== user.id) throw new HttpError(404, "ไม่พบแปลง");
   return plot;
 }

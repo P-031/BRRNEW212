@@ -19,6 +19,14 @@ class ApiEndpoints {
   static const String plotsOutline = '/plots/outline';
   static const String plotsChanges = '/plots/changes';
 
+  /// แปลงที่ถูกลบ (soft delete) ของชาวไร่ในความดูแล — GET เจ้าหน้าที่เท่านั้น
+  /// คืน `{items:[{id,name,season,areaSqm,published,farmer,deletedAt,deletedBy,version}]}`
+  static const String plotsDeleted = '/plots/deleted';
+
+  /// กู้คืนแปลงที่ถูกลบ — POST เจ้าหน้าที่เท่านั้น คืน detail แปลง
+  /// 409 `PLOT_OVERLAP` = มีแปลงอื่นวาดทับพื้นที่เดิมอยู่
+  static String plotRestore(String id) => '/plots/$id/restore';
+
   /// Distinct production years with counts for the download picker.
   static const String plotsYears = '/plots/years';
 

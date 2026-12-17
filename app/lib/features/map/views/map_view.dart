@@ -16,6 +16,7 @@ import 'package:brr/core/services/app_route_observer.dart';
 import 'package:brr/core/theme/app_theme.dart';
 import 'package:brr/core/widgets/error_retry_view.dart';
 import 'package:brr/core/widgets/plot_filter_sheet.dart';
+import 'package:brr/features/map/data/plot_tile_style.dart';
 import 'package:brr/features/map/models/parcel.dart';
 import 'package:brr/features/map/viewmodels/map_viewmodel.dart';
 import 'package:brr/features/map/views/web_map_kick_stub.dart'
@@ -795,6 +796,36 @@ class _MapBodyState extends State<_MapBody> with RouteAware {
                                       : 'กำลังเก็บข้อมูลไว้ใช้ตอนไม่มีเน็ต')
                                 : vm.offlineSyncError!,
                             failed: !vm.offlineSyncing,
+                          ),
+                        ),
+                      ),
+                    // ป้ายเวลาซิงก์เล็ก ๆ (ตัวหนังสือจาง ๆ) — หายเองหลังซิงก์เสร็จ 5 วิ
+                    if (vm.syncTimingLabel != null && vm.offlineSyncError == null)
+                      Positioned(
+                        left: 12,
+                        right: widget.parcelBrowser ? 92 : 16,
+                        bottom: widget.parcelBrowser
+                            ? (vm.offlineSyncing ? 152 : 104)
+                            : (vm.offlineSyncing ? 168 : 120),
+                        child: IgnorePointer(
+                          child: Center(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.35),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                vm.syncTimingLabel!,
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
