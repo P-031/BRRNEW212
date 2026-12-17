@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:brr/features/all_areas_map/data/local_plot_cache.dart';
 import 'package:brr/features/auth/models/user_profile.dart';
 import 'package:brr/features/map/data/parcel_service.dart';
 import 'package:brr/features/map/data/satellite_thumb_service.dart';
@@ -60,6 +61,7 @@ class ParcelDetailViewModel extends ChangeNotifier {
   Future<void> deleteParcel() async {
     final current = await detail;
     await _service.deleteParcel(parcel.id, version: current?.version);
+    await uncacheDeletedPlot(parcel.id);
   }
 
   Future<Uint8List?> loadServerImage(String url) =>

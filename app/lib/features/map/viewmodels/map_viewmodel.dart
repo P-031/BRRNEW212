@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 
+import 'package:brr/features/all_areas_map/data/local_plot_cache.dart';
 import 'package:brr/features/auth/models/user_profile.dart';
 import 'package:brr/features/map/models/parcel.dart';
 import 'package:brr/features/map/models/parcel_meta.dart';
@@ -11,6 +12,7 @@ import 'package:brr/core/services/api_client.dart';
 import 'package:brr/core/utils/fuzzy_search.dart';
 import 'package:brr/features/map/data/location_service.dart';
 import 'package:brr/features/map/data/parcel_service.dart';
+import 'package:brr/features/map/data/plot_cache_policy.dart';
 import 'package:brr/features/map/data/plot_db.dart';
 import 'package:brr/features/map/viewmodels/drafts_viewmodel.dart';
 import 'package:brr/features/map/viewmodels/parcel_detail_viewmodel.dart';
@@ -36,6 +38,7 @@ class MapViewModel extends ChangeNotifier {
     // โหลดสถานะจุดเสี่ยงทันที — polygon ทาสีตามค่านี้
     unawaited(refreshRiskTypes());
     plotStoreRevision.addListener(_onPlotStoreChanged);
+    plotSyncTiming.addListener(_onPlotSyncTiming);
     if (initialParcels != null) {
       _seedParcels = List<Parcel>.of(initialParcels);
     }
@@ -60,6 +63,8 @@ class MapViewModel extends ChangeNotifier {
   List<Parcel> _seedParcels = const [];
 
   void _onPlotStoreChanged() {
+    // จุดเสี่ยงที่เก็บเบื้องหลังหลังซิงก์เปลี่ยน → อ่านสีใหม่ (ถ้าไม่เปลี่ยนไม่วาดซ้ำ)
+    unawaited(_refreshStoredRiskTypes());
     _tileEpoch++;
     _invalidateFilter();
     _safeNotify();
@@ -806,6 +811,71 @@ class MapViewModel extends ChangeNotifier {
   Map<String, String> _serverRisks = const {};
   int _riskGen = 0;
 
+  /// อ่านจุดเสี่ยงที่เก็บในเครื่องใหม่ — วาดใหม่เฉพาะเมื่อสีเปลี่ยนจริง
+  Future<void> _refreshStoredRiskTypes() async {
+    try {
+      final stored = await _service.storedRiskTypes(_yearAllowlist);
+      final local = await _service.riskPointTypes();
+      if (_disposed) return;
+      final next = {...stored, ..._serverRisks, ...local};
+      if (mapEquals(_riskTypes, next)) return;
+      _riskTypes = next;
+      _tileEpoch++;
+      _safeNotify();
+    } catch (_) {}
+  }
+
+  /// ป้ายเวลาซิงก์เล็ก ๆ — ระหว่างโหลดเดินเวลาทุก 250 ms จบแล้วค้าง 5 วิแล้วหาย
+  String? _syncTimingLabel;
+  String? get syncTimingLabel => _syncTimingLabel;
+  Timer? _syncTimingTicker;
+  Timer? _syncTimingHide;
+  final Stopwatch _syncTimingClock = Stopwatch();
+  int _syncTimingBaseMs = 0;
+
+  void _onPlotSyncTiming() {
+    final t = plotSyncTiming.value;
+    _syncTimingTicker?.cancel();
+    _syncTimingTicker = null;
+    _syncTimingHide?.cancel();
+    _syncTimingHide = null;
+    if (t == null) {
+      _syncTimingClock.stop();
+      if (_syncTimingLabel == null) return;
+      _syncTimingLabel = null;
+      _safeNotify();
+      return;
+    }
+    if (t.running) {
+      _syncTimingBaseMs = t.elapsedMs;
+      _syncTimingClock
+        ..reset()
+        ..start();
+      _syncTimingLabel = plotSyncTimingLabel(t);
+      _syncTimingTicker = Timer.periodic(const Duration(milliseconds: 250), (_) {
+        final cur = plotSyncTiming.value;
+        if (cur == null || !cur.running) return;
+        _syncTimingLabel = plotSyncTimingLabel(
+          PlotSyncTiming(
+            rows: cur.rows,
+            elapsedMs: _syncTimingBaseMs + _syncTimingClock.elapsedMilliseconds,
+            running: true,
+          ),
+        );
+        _safeNotify();
+      });
+      _safeNotify();
+      return;
+    }
+    _syncTimingClock.stop();
+    _syncTimingLabel = plotSyncTimingLabel(t);
+    _syncTimingHide = Timer(const Duration(seconds: 5), () {
+      _syncTimingLabel = null;
+      _safeNotify();
+    });
+    _safeNotify();
+  }
+
   /// โหลดจุดเสี่ยงจากเครื่องใหม่ — เรียกตอนเปิดแผนที่และหลัง sheet
   /// แปลงปิด (บันทึกจุดเสี่ยงใน info sheet → สี polygon เปลี่ยนทันที)
   Future<void> refreshRiskTypes() async {
@@ -826,6 +896,7 @@ class MapViewModel extends ChangeNotifier {
     double east,
     double north,
   ) async {
+    if (!_showRisk) return;
     final gen = ++_riskGen;
     try {
       final server = await _service.fetchRiskTypes(
@@ -836,11 +907,13 @@ class MapViewModel extends ChangeNotifier {
         years: _yearAllowlist,
       );
       if (gen != _riskGen) return;
-      _serverRisks = server;
+      _serverRisks = {..._serverRisks, ...server};
       final stored = await _service.storedRiskTypes(_yearAllowlist);
       final local = await _service.riskPointTypes();
       if (gen != _riskGen) return;
-      _riskTypes = {...stored, ...server, ...local};
+      final next = {...stored, ..._serverRisks, ...local};
+      if (mapEquals(_riskTypes, next)) return;
+      _riskTypes = next;
       _tileEpoch++;
       _safeNotify();
     } catch (_) {
@@ -848,7 +921,9 @@ class MapViewModel extends ChangeNotifier {
       final stored = await _service.storedRiskTypes(_yearAllowlist);
       final local = await _service.riskPointTypes();
       if (gen != _riskGen) return;
-      _riskTypes = {...stored, ...local};
+      final next = {...stored, ..._serverRisks, ...local};
+      if (mapEquals(_riskTypes, next)) return;
+      _riskTypes = next;
       _tileEpoch++;
       _safeNotify();
     }
@@ -1075,6 +1150,9 @@ class MapViewModel extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     plotStoreRevision.removeListener(_onPlotStoreChanged);
+    plotSyncTiming.removeListener(_onPlotSyncTiming);
+    _syncTimingTicker?.cancel();
+    _syncTimingHide?.cancel();
     _posSub?.cancel();
     _remoteSearchTimer?.cancel();
     positionListenable.dispose();
@@ -1215,7 +1293,9 @@ class MapViewModel extends ChangeNotifier {
     final now = DateTime.now();
     synced.forEach((season, at) {
       if (allow != null && !allow.contains(season)) return;
-      if (now.difference(at) >= localExpiresAfter) due.add(season);
+      // stale-while-revalidate: ข้อมูลเก่ากว่า 30 นาที (เท่าหน้าพี่เลี้ยง) ซิงก์ส่วนต่างเบื้องหลัง
+      // แผนที่ยังวาดจากเครื่องตลอด — ส่วนต่างที่ไม่มีอะไรเปลี่ยนไม่ล้างรูปช่อง
+      if (now.difference(at) >= deltaSyncAfter) due.add(season);
     });
     if (due.isEmpty) return;
     await syncOfflineInBackground(due);
@@ -1277,17 +1357,29 @@ class MapViewModel extends ChangeNotifier {
     _offlineSyncError = null;
     _safeNotify();
     try {
-      await _service.syncYearsToDb(seasons);
+      final wasLocal = _localMode;
+      final changes = await _service.syncYearsToDb(seasons);
       if (_disposed) return;
       _localMode = true;
       _offlineSyncError = null;
-      _tileEpoch++;
       await refreshSyncStatus();
-      await _refreshLocalOptions();
-      final b = _viewBox;
-      if (b != null) {
-        await loadViewport(b.w, b.s, b.e, b.n, force: true);
+      // ไม่มีอะไรเปลี่ยน + อยู่โหมดเครื่องอยู่แล้ว → ไม่ล้างรูปช่อง ไม่โหลดกรอบใหม่
+      // (มีการเปลี่ยน → plotStoreRevision แจ้ง _onPlotStoreChanged ให้อยู่แล้ว)
+      if (changes > 0 || !wasLocal) {
+        _tileEpoch++;
+        await _refreshLocalOptions();
+        final b = _viewBox;
+        if (b != null) {
+          await loadViewport(b.w, b.s, b.e, b.n, force: true);
+        }
       }
+      // ล้างไฟล์ปีเก่าที่ไม่ได้ใช้ (เก็บปีที่เลือกดู + ปีที่เพิ่งซิงก์ไว้เสมอ)
+      unawaited(
+        _service.evictOldSeasons({
+          ...seasons,
+          ...?_yearAllowlist?.whereType<String>(),
+        }),
+      );
     } catch (e, st) {
       // ไม่กลืน error เงียบๆ — log สาเหตุจริง ส่วนป้ายบนจอคงข้อความสั้นไว้ให้ผู้ใช้
       debugPrint('offline sync failed: $e\n$st');
@@ -1305,6 +1397,9 @@ class MapViewModel extends ChangeNotifier {
   /// เวลาซิงก์ล่าสุดของปีที่เลือก (เอาปีที่เก่าสุด) — ใช้โชว์ "อัปเดตเมื่อ"
   DateTime? _localSyncedAt;
   DateTime? get localSyncedAt => _localSyncedAt;
+
+  /// เปิดแผนที่แล้วข้อมูลเก่ากว่านี้ → ซิงก์ส่วนต่างเบื้องหลัง (ถูกมากหลังแก้ Phase 4)
+  static const deltaSyncAfter = Duration(minutes: 30);
 
   /// ใกล้ครบ 7 วันแล้วควรอัปเดตล่วงหน้า — ข้อมูลยังใช้ได้
   static const localStaleAfter = Duration(days: 6);
@@ -1851,6 +1946,7 @@ class MapViewModel extends ChangeNotifier {
         points: List.of(_draft),
         survey: _surveyPayload(),
       );
+      await cacheCreatedPlot(p);
       _lastPhotoNotice = _service.takePhotoNotice();
       // ชาวไร่ส่งแล้วรออนุมัติ — ยังไม่วาดบนแผนที่ ไปอยู่แท็บสถานะแปลง
       if (!p.pendingApproval) {

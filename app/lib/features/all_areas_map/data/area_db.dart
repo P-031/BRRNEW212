@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'dart:async';
 
 import 'package:sqflite/sqflite.dart';
@@ -77,7 +79,7 @@ class AreaDb {
     final dir = await getDatabasesPath();
     final db = await openDatabase(
       '$dir/all_areas.db',
-      version: 1,
+      version: 2,
       // WAL + synchronous=NORMAL: commit ทีละหน้าไม่ต้อง fsync หนักทุกครั้ง
       onConfigure: (db) async {
         try {
@@ -91,6 +93,16 @@ class AreaDb {
         await db.execute(_createAreaSql);
         await _createIndexes(db);
         await db.execute('CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)');
+        await db.execute(
+          'ALTER TABLE area ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0',
+        );
+      },
+      onUpgrade: (db, pldversion, _) async {
+        if (pldversion < 2) {
+          await db.execute(
+            'ALTER TABLE area ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0',
+          );
+        }
       },
     );
     return AreaDb._(db);
@@ -117,13 +129,13 @@ class AreaDb {
     if (zoneId == null || zoneId.isEmpty) {
       return _db.delete(
         'area',
-        where: 'year = ? AND sync_gen < ?',
+        where: 'year = ? AND sync_gen < ? AND local_only = 0',
         whereArgs: [year, gen],
       );
     }
     return _db.delete(
       'area',
-      where: 'year = ? AND zone_id = ? AND sync_gen < ?',
+      where: 'year = ? AND zone_id = ? AND sync_gen < ? AND local_only = 0',
       whereArgs: [year, zoneId, gen],
     );
   }
@@ -271,4 +283,20 @@ class AreaDb {
     'k': k,
     'v': v,
   }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  /// หา id ปีของ API พี่เลี้ยงจากชื่อปี เช่น "2569/70" (เก็บไว้ใน meta 'years')
+  Future<String?> yearIdByName(String name) async {
+    final raw = await getMeta('years');
+    if (raw == null) return null;
+    final list = jsonDecode(raw);
+    if (list is! List) return null;
+    for (final item in list) {
+      if (item is Map && '${item['name']}' == name) return '${item['id']}';
+    }
+    return null;
+  }
+
+  /// ลบแปลงออกจาก cache ทุกปี (ใช้ตอนลบแปลง)
+  Future<int> deleteById(String id) =>
+      _db.delete('area', where: 'id = ?', whereArgs: [id]);
 }

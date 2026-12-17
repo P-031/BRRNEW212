@@ -1,4 +1,5 @@
 import { prisma } from "../db/prisma";
+import { livePlot } from "../plot/live";
 
 export function loadOptionsAndPlaces() {
   return Promise.all([
@@ -9,7 +10,7 @@ export function loadOptionsAndPlaces() {
 
 export function listRecentPlots(farmerIds: string[]) {
   return prisma.plot.findMany({
-    where: { farmerId: { in: farmerIds } },
+    where: { farmerId: { in: farmerIds }, ...livePlot },
     select: { id: true, name: true },
     orderBy: { updatedAt: "desc" },
     take: 300,

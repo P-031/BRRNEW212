@@ -52,7 +52,7 @@ export function listForFarmers(
 ) {
   return prisma.plotRequest.findMany({
     where: {
-      plot: { farmerId: { in: farmerIds } },
+      plot: { farmerId: { in: farmerIds }, deletedAt: null },
       ...(cursor
         ? {
             OR: [
@@ -99,7 +99,8 @@ export function findSaved(tx: Tx, id: string) {
 }
 
 export function updatePlot(tx: Tx, plotId: string, data: Prisma.PlotUpdateInput) {
-  return tx.plot.update({ where: { id: plotId }, data });
+  // แปลงที่ถูกลบแล้ว (soft) ห้ามแก้ — ถ้าถูกลบระหว่างอนุมัติจะได้ P2025 แล้วทรานแซกชันย้อนกลับ
+  return tx.plot.update({ where: { id: plotId, deletedAt: null }, data });
 }
 
 export function findFarmer(tx: Tx, id: string) {
@@ -112,6 +113,7 @@ export function findCare(tx: Tx, officerId: string, farmerId: string) {
   });
 }
 
+/** tombstone ของเจ้าของเดิม + ปีเดิม ใช้ทั้งตอนเปลี่ยนเจ้าของและเปลี่ยนปีการผลิต */
 export function rememberPreviousFarmer(
   tx: Tx,
   plot: { id: string; farmerId: string; season: string },

@@ -1,10 +1,14 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../../db/prisma";
+import { dropAliveTombstones, livePlot } from "../../../plot/live";
 import { summarySelect } from "../../../plot/plotAccess";
 
 export function distinctSeasons(farmerIds: string[] | null) {
   return prisma.plot.findMany({
-    where: farmerIds === null ? { published: true } : { published: true, farmerId: { in: farmerIds } },
+    where:
+      farmerIds === null
+        ? { published: true, ...livePlot }
+        : { published: true, ...livePlot, farmerId: { in: farmerIds } },
     distinct: ["season"],
     select: { season: true },
     orderBy: { season: "desc" },
@@ -14,7 +18,10 @@ export function distinctSeasons(farmerIds: string[] | null) {
 export function countBySeason(farmerIds: string[] | null) {
   return prisma.plot.groupBy({
     by: ["season"],
-    where: farmerIds === null ? { published: true } : { published: true, farmerId: { in: farmerIds } },
+    where:
+      farmerIds === null
+        ? { published: true, ...livePlot }
+        : { published: true, ...livePlot, farmerId: { in: farmerIds } },
     _count: { _all: true },
     orderBy: { season: "desc" },
   });
@@ -33,7 +40,7 @@ export async function search(input: {
   cursor?: { createdAt: Date; id: string };
   limit: number;
 }) {
-  const and: Prisma.PlotWhereInput[] = [{ published: true }];
+  const and: Prisma.PlotWhereInput[] = [{ published: true }, livePlot];
   if (input.farmerIds !== null) and.push({ farmerId: { in: input.farmerIds } });
   if (input.season) and.push({ season: input.season });
   else if (input.years.length > 0 || input.includeBlank) {
@@ -96,8 +103,12 @@ export async function search(input: {
   return { total, plots };
 }
 
-export function deletedSince(season: string, since: Date, farmerIds: string[] | null) {
-  return prisma.deletedRecord.findMany({
+/**
+ * tombstone ของแปลงในปีนั้นหลัง since — ตัด id ที่ยังมีชีวิตอยู่และผู้เรียกยังมองเห็นออก
+ * (เช่น เปลี่ยนเจ้าของแล้วดู scope=all) กันแอปลบแปลงที่ยังอยู่ทิ้ง
+ */
+export async function deletedSince(season: string, since: Date, farmerIds: string[] | null) {
+  const rows = await prisma.deletedRecord.findMany({
     where: {
       kind: "PLOT",
       season,
@@ -106,6 +117,18 @@ export function deletedSince(season: string, since: Date, farmerIds: string[] | 
     },
     select: { recordId: true },
   });
+  if (rows.length === 0) return rows;
+  const alive = await prisma.plot.findMany({
+    where: {
+      id: { in: rows.map((row) => row.recordId) },
+      season,
+      published: true,
+      ...livePlot,
+      ...(farmerIds ? { farmerId: { in: farmerIds } } : {}),
+    },
+    select: { id: true },
+  });
+  return dropAliveTombstones(rows, alive.map((plot) => plot.id));
 }
 
 export function listSurveys(plotId: string) {

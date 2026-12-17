@@ -3,7 +3,7 @@ import { currentUser } from "../../../auth/auth";
 import { route } from "../../../http/http";
 import { singlePhoto } from "../../../http/upload";
 import { pathId } from "../shared/common";
-import { checkOverlap, createParcel, deleteParcel, saveParcelPhoto, updateParcel } from "./plotEdits.service";
+import { checkOverlap, createParcel, deleteParcel, restoreParcel, saveParcelPhoto, updateParcel } from "./plotEdits.service";
 import { send } from "../shared/reply";
 
 export const plotEditsRouter = Router();
@@ -33,6 +33,13 @@ plotEditsRouter.delete(
   "/plots/:plotId",
   route(async (req, res) => {
     send(res, await deleteParcel(currentUser(req), pathId(req.params.plotId), req.query));
+  }),
+);
+
+plotEditsRouter.post(
+  "/plots/:plotId/restore",
+  route(async (req, res) => {
+    send(res, await restoreParcel(currentUser(req), pathId(req.params.plotId)));
   }),
 );
 

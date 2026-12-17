@@ -113,6 +113,12 @@ model Plot {
   surveyedAt DateTime?
   createdAt  DateTime                               @default(now())
   updatedAt  DateTime                               @updatedAt
+  /// Soft delete: null = ยังใช้งาน, มีค่า = ถูกลบแบบกู้คืนได้ (ลูกทั้งหมดซ่อนตามแม่ผ่าน plot: { deletedAt: null })
+  deletedAt  DateTime?
+  /// user id ของคนที่ลบ (ไว้ตรวจสอบย้อนหลัง)
+  deletedBy  String?
+  /// เวลากู้คืนล่าสุด ใช้บอก /sync ให้ส่งลูกกลับไปใหม่
+  restoredAt DateTime?
 
   farmer  User          @relation(fields: [farmerId], references: [id], onDelete: Cascade)
   yields  YieldRecord[]
@@ -129,6 +135,9 @@ model Plot {
   @@index([season, updatedAt, id])
   @@index([published, createdAt, id])
   @@index([boundary], type: Gist)
+  @@index([deletedAt])
+  // Partial indexes (WHERE "deletedAt" IS NULL) สร้างด้วย SQL ตรงใน prisma/sql/plot_soft_delete.sql
+  // ยังไม่ประกาศในไฟล์นี้ เพราะ DB มี drift เดิมอยู่และไม่ได้ใช้ migrate dev
 }
 
 /// Every walk around a plot, oldest first. The newest one is the plot's boundary.
@@ -223,6 +232,7 @@ model DeletedRecord {
 
   @@id([kind, recordId])
   @@index([farmerId, deletedAt])
+  @@index([season, deletedAt])
 }
 
 model PlotRequest {
@@ -304,3 +314,16 @@ model PlotCut {
   updatedAt     DateTime  @updatedAt
   plot          Plot      @relation(fields: [plotId], references: [id], onDelete: Cascade)
 }
+
+ model MockPlot {
+  id            Int       @id @default(autoincrement())
+  season        String
+  code          String
+  name          String
+  zone          String
+  caneType      String
+  areaRai       Float
+  updatedAt     DateTime  @updatedAt
+
+  @@index([season])
+ }

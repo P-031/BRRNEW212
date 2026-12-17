@@ -4,7 +4,7 @@ import type { Tx } from "../shared/db";
 
 export function listRisks(farmerIds: string[]) {
   return prisma.riskPoint.findMany({
-    where: { plot: { farmerId: { in: farmerIds } } },
+    where: { plot: { farmerId: { in: farmerIds }, deletedAt: null } },
   });
 }
 
@@ -69,7 +69,7 @@ export function upsertCut(
 
 export function setCutStatus(tx: Tx, plotId: string, version: number, status: string) {
   return tx.plot.updateMany({
-    where: { id: plotId, version },
+    where: { id: plotId, version, deletedAt: null },
     data: { cutStatus: status, version: { increment: 1 } },
   });
 }

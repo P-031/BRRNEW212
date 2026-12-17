@@ -10,6 +10,7 @@ import { fieldRouter } from "./routes/field/index";
 import { sessionRouter } from "./routes/session";
 import { syncRouter } from "./routes/sync";
 import { metaRouter } from "./routes/meta";
+import { mockPlotsLabRouter } from "./lab/mockPlots.route";
 import {  uploadDir } from "./http/upload";
 import compression from "compression";
 
@@ -67,6 +68,9 @@ export function createApp() {
   app.use("/api/v1/auth/token", rateLimit(limitOptions));
   app.use("/api/v1/auth/refresh", rateLimit({ ...limitOptions, max: 30 }));
   app.use(sessionRouter);
+  if (process.env.NODE_ENV !== "production") {
+    app.use(mockPlotsLabRouter);
+  }
   app.use(requireAuth);
   app.use("/uploads", express.static(uploadDir));
   app.use(accountRouter);

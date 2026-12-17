@@ -11,6 +11,7 @@ import 'package:brr/core/config/app_info.dart';
 import 'package:brr/core/theme/app_theme.dart';
 import 'package:brr/features/map/viewmodels/failed_edits_viewmodel.dart';
 import 'package:brr/features/menu/viewmodels/menu_viewmodel.dart';
+import 'package:brr/features/map/views/deleted_plots_view.dart';
 import 'package:brr/features/map/views/failed_edits_view.dart';
 import 'package:brr/features/menu/views/change_password_view.dart';
 import 'package:brr/features/menu/views/edit_profile_view.dart';
@@ -123,6 +124,18 @@ class _MenuBody extends StatelessWidget {
                       onTap: () => Navigator.of(context).push(
                         MaterialPageRoute(
                           builder: (_) => const RequestApprovalView(),
+                        ),
+                      ),
+                    ),
+                  // แปลงที่ถูกลบ + กู้คืน — เฉพาะ officer (backend กัน 403 อีกชั้น)
+                  if (vm.isOfficer)
+                    _item(
+                      context,
+                      Iconsax.trash,
+                      'แปลงที่ถูกลบ (กู้คืน)',
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => const DeletedPlotsView(),
                         ),
                       ),
                     ),

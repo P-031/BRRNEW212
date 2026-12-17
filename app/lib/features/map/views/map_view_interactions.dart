@@ -321,12 +321,18 @@ extension _MapInteractions on _MapBodyState {
   void _openLegend() {
     // (swatch สี, icon, label) — ลำดับตามที่ผู้ใช้เจอบ่อยสุดก่อน
     final entries = <(Color, Color, IconData, String)>[
-      (
-        AppColors.purple.withValues(alpha: 0.3),
-        AppColors.purple,
-        Iconsax.map_1,
-        'แปลงที่บันทึกแล้ว',
-      ),
+      // แผนที่แปลงทั้งหมด: สีตามประเภทอ้อยชุดเดียวกับหน้าพี่เลี้ยง (ขอบขาว)
+      if (widget.parcelBrowser) ...[
+        (plotFillForCane('ปลูก'), Colors.white, Iconsax.map_1, 'อ้อยปลูกใหม่'),
+        (plotFillForCane('ตอ'), Colors.white, Iconsax.map_1, 'อ้อยตอ'),
+        (plotFillForCane(null), Colors.white, Iconsax.map_1, 'อื่น ๆ'),
+      ] else
+        (
+          AppColors.purple.withValues(alpha: 0.3),
+          AppColors.purple,
+          Iconsax.map_1,
+          'แปลงที่บันทึกแล้ว',
+        ),
       for (final (type, label) in [
         ('น้ำท่วม', 'จุดเสี่ยง — น้ำท่วม'),
         ('แห้งแล้ง', 'จุดเสี่ยง — แห้งแล้ง'),

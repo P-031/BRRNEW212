@@ -1,5 +1,9 @@
 import 'dart:async';
-import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart';
+import 'package:latlong2/latlong.dart';
+
+import 'package:brr/features/all_areas_map/data/area_tile_source.dart';
 
 import 'package:brr/core/utils/fuzzy_search.dart';
 import 'package:brr/features/map/data/parcel_local_store.dart';
@@ -8,6 +12,7 @@ import 'package:brr/features/map/data/plot_record.dart';
 import 'package:brr/features/map/data/plot_ring_codec.dart';
 import 'package:brr/features/map/data/plot_tile_math.dart';
 import 'package:brr/features/map/data/plot_tile_painter.dart';
+import 'package:brr/features/map/data/plot_tile_style.dart';
 import 'package:brr/features/map/models/parcel.dart';
 
 const plotTileSize = 512;
@@ -57,13 +62,17 @@ class PlotTileQuery {
 }
 
 final _tileCache = <String, Uint8List>{};
-const _tileCacheMax = 64;
+
+// ตั้งค่าการวาดเท่าหน้าพี่เลี้ยง (area_tile_source.dart): พร้อมกัน 3 ช่อง จำ 96 ช่อง
+const _tileCacheMax = 96;
+const _maxConcurrentTiles = 3;
+const _rowsPerQuery = 500;
 
 int _activeTiles = 0;
 final _tileWaiters = <Completer<void>>[];
 
 Future<void> _acquireTileSlot() async {
-  if (_activeTiles < 2) {
+  if (_activeTiles < _maxConcurrentTiles) {
     _activeTiles++;
     return;
   }
@@ -87,6 +96,9 @@ void _rememberTile(String key, Uint8List bytes) {
     _tileCache.remove(_tileCache.keys.first);
   }
 }
+
+/// ล้างรูปช่องที่จำไว้ — คืนหน่วยความจำ (ข้อมูลเปลี่ยนจะได้ key ใหม่อยู่แล้ว)
+void clearPlotTileCache() => _tileCache.clear();
 
 List<String> _seasonsOf(Set<String?> years, Map<String, DateTime> synced) {
   final wanted = years.whereType<String>().toSet();
@@ -112,28 +124,20 @@ bool _rowVisible(Map<String, Object?> row, PlotTileQuery query) {
   return looseContains('${row['searchText'] ?? ''}', query.search);
 }
 
-const _tileColumns = [
-  'id',
-  'name',
-  'minLng',
-  'minLat',
-  'maxLng',
-  'maxLat',
-  'centerLat',
-  'centerLng',
-  'productionYear',
-  'zone',
-  'caneType',
-  'caneGroup',
-  'rootNo',
-  'searchText',
-  'ring',
-  'farmerName',
-  'farmerId',
-  'farmerUsername',
-  'sequenceNo',
-];
+({String where, List<Object?> args}) _filterSqlOf(PlotTileQuery query) =>
+    plotFilterSql(
+      filterYears: query.filterYears,
+      zones: query.zones,
+      caneTypes: query.caneTypes,
+      planted: query.planted,
+      groups: query.groups,
+    );
 
+/// วาดช่องแผนที่แปลงทั้งหมด — วิธีเดียวกับหน้าพี่เลี้ยง:
+/// - ตัวกรองอยู่ใน WHERE ของ SQL (ไม่อ่าน ring มากรองใน Dart)
+/// - ซูม < 12 ให้ SQLite รวมเป็นช่องตาราง 2 พิกเซล (GROUP BY) ไม่ดึงแปลงทีละแถว
+/// - ซูมใกล้อ่านทีละ 500 แถวแบบ keyset rowid และอ่าน ring เฉพาะตอนนี้
+/// - สีตามประเภทอ้อย โปร่ง 50% ขอบขาว 0/2/4 px ตามซูม
 Future<Uint8List?> renderPlotTile({
   required int x,
   required int y,
@@ -152,88 +156,93 @@ Future<Uint8List?> renderPlotTile({
   try {
     final again = _tileCache[key];
     if (again != null) return again;
+    final clock = Stopwatch()..start();
     final uid = ParcelLocalStore.userScope;
     if (uid == null) return null;
+    // จำในหน่วยความจำแล้ว (PlotDb) ไม่ list โฟลเดอร์ทุกช่องแบบเดิม
     final synced = await PlotDb.syncedSeasons(uid);
     final seasons = _seasonsOf(query.years, synced);
     if (seasons.isEmpty) return null;
 
-    final bounds = tileBounds(x, y, zoom);
-    final pad = padTileBounds(bounds, zoom, plotTileSize);
+    final pad = padTileBounds(tileBounds(x, y, zoom), zoom, plotTileSize);
+    final filter = _filterSqlOf(query);
+    final search = query.search.trim();
+    final detailed = zoom >= areaShapeMinZoom;
     final shapes = <PlotTileShape>[];
+    final columns = [
+      'rowid',
+      'id',
+      'minLng',
+      'minLat',
+      'maxLng',
+      'maxLat',
+      'caneType',
+      'rootNo',
+      'centerLat',
+      'centerLng',
+      if (detailed) 'ring',
+      if (search.isNotEmpty) 'searchText',
+    ];
 
     for (final season in seasons) {
       final db = await PlotDb.open(uid, season);
-      var offset = 0;
-      const page = 400;
-      while (true) {
-        final rows = await db.queryBoxRows(
+      if (!detailed && search.isEmpty) {
+        final cell = areaGridCell(zoom, (pad.north + pad.south) / 2);
+        final cells = await db.gridCells(
+          filter.where,
+          filter.args,
           pad.west,
           pad.south,
           pad.east,
           pad.north,
-          limit: page,
-          offset: offset,
-          columns: _tileColumns,
+          classSql: plotCaneClassSql,
+          cellLng: cell.lng,
+          cellLat: cell.lat,
         );
-        if (rows.isEmpty) break;
-        for (final row in rows) {
-          if (!_rowVisible(row, query)) continue;
-          final risk = query.risks['${row['id']}'] ?? '';
-          final fill = plotFillForRisk(risk, showRisk: query.showRisk);
-          final stroke = plotStrokeForRisk(risk, showRisk: query.showRisk);
-          final minLng = (row['minLng'] as num?)?.toDouble();
-          final minLat = (row['minLat'] as num?)?.toDouble();
-          final maxLng = (row['maxLng'] as num?)?.toDouble();
-          final maxLat = (row['maxLat'] as num?)?.toDouble();
-          if (minLng != null &&
-              minLat != null &&
-              maxLng != null &&
-              maxLat != null) {
-            final a = projectToTile(
-              lat: maxLat,
-              lng: minLng,
-              tileX: x,
-              tileY: y,
-              zoom: zoom,
-              size: plotTileSize,
-            );
-            final b = projectToTile(
-              lat: minLat,
-              lng: maxLng,
-              tileX: x,
-              tileY: y,
-              zoom: zoom,
-              size: plotTileSize,
-            );
-            if ((a.x - b.x).abs() < 1.2 && (a.y - b.y).abs() < 1.2) {
-              shapes.add(
-                PlotTileShape(
-                  points: const [],
-                  fill: fill,
-                  stroke: stroke,
-                  dotLat: (minLat + maxLat) / 2,
-                  dotLng: (minLng + maxLng) / 2,
-                ),
-              );
-              continue;
-            }
-          }
-          final points = decodeRing(row['ring']);
-          if (points.length < 3) continue;
+        for (final row in cells) {
+          final gx = (row['gx'] as num?)?.toInt();
+          final gy = (row['gy'] as num?)?.toInt();
+          if (gx == null || gy == null) continue;
+          final w = gx * cell.lng;
+          final s = gy * cell.lat;
+          final e = w + cell.lng;
+          final n = s + cell.lat;
           shapes.add(
             PlotTileShape(
-              points: points,
-              fill: fill,
-              stroke: stroke,
-              rootNo: row['rootNo']?.toString(),
-              centerLat: (row['centerLat'] as num?)?.toDouble(),
-              centerLng: (row['centerLng'] as num?)?.toDouble(),
+              points: [LatLng(n, w), LatLng(n, e), LatLng(s, e), LatLng(s, w)],
+              fill: areaFillColor(
+                areaFillOfClass((row['cls'] as num?)?.toInt() ?? 3),
+              ),
+              stroke: plotStrokeWhite,
             ),
           );
         }
-        if (rows.length < page) break;
-        offset += page;
+        continue;
+      }
+      var after = 0;
+      while (true) {
+        final rows = await db.queryTileRows(
+          filter.where,
+          filter.args,
+          pad.west,
+          pad.south,
+          pad.east,
+          pad.north,
+          columns: columns,
+          limit: _rowsPerQuery,
+          afterRowId: after,
+        );
+        if (rows.isEmpty) break;
+        for (final row in rows) {
+          if (search.isNotEmpty &&
+              !looseContains('${row['searchText'] ?? ''}', search)) {
+            continue;
+          }
+          final shape = _plotShape(row, detailed: detailed, query: query);
+          if (shape != null) shapes.add(shape);
+        }
+        after = (rows.last['rowid'] as num).toInt();
+        if (rows.length < _rowsPerQuery) break;
         await Future<void>.delayed(Duration.zero);
       }
     }
@@ -245,12 +254,50 @@ Future<Uint8List?> renderPlotTile({
       size: plotTileSize,
       shapes: shapes,
       showRoots: query.showRoots,
+      strokeWidth: areaStrokeWidth(zoom),
     );
     if (png != null) _rememberTile(key, png);
+    if (kDebugMode && clock.elapsedMilliseconds > 250) {
+      debugPrint(
+        '[plots] slow tile z$zoom ($x,$y) shapes=${shapes.length} '
+        '${clock.elapsedMilliseconds}ms',
+      );
+    }
     return png;
   } finally {
     _releaseTileSlot();
   }
+}
+
+/// แปลงหนึ่งแถว → รูปที่จะวาด: พื้นสีตามประเภทอ้อย ขอบขาว
+/// ถ้าเปิดชั้นจุดเสี่ยงและแปลงมีจุดเสี่ยง ขอบเป็นสีจุดเสี่ยงแทน (พื้นยังเหมือนหน้าพี่เลี้ยง)
+PlotTileShape? _plotShape(
+  Map<String, Object?> row, {
+  required bool detailed,
+  required PlotTileQuery query,
+}) {
+  final w = (row['minLng'] as num?)?.toDouble();
+  final s = (row['minLat'] as num?)?.toDouble();
+  final e = (row['maxLng'] as num?)?.toDouble();
+  final n = (row['maxLat'] as num?)?.toDouble();
+  if (w == null || s == null || e == null || n == null) return null;
+  var stroke = plotStrokeWhite;
+  if (query.showRisk) {
+    final risk = query.risks['${row['id']}'] ?? '';
+    if (risk.isNotEmpty) stroke = plotStrokeForRisk(risk, showRisk: true);
+  }
+  var points = detailed ? decodeRing(row['ring']) : const <LatLng>[];
+  if (points.length < 3) {
+    points = [LatLng(n, w), LatLng(n, e), LatLng(s, e), LatLng(s, w)];
+  }
+  return PlotTileShape(
+    points: points,
+    fill: plotFillForCane(row['caneType'] as String?),
+    stroke: stroke,
+    rootNo: row['rootNo']?.toString(),
+    centerLat: (row['centerLat'] as num?)?.toDouble(),
+    centerLng: (row['centerLng'] as num?)?.toDouble(),
+  );
 }
 
 Future<Parcel?> localParcelAt({
@@ -362,44 +409,41 @@ Future<int> countLocalPlots({
   if (uid == null) return 0;
   final synced = await PlotDb.syncedSeasons(uid);
   var total = 0;
-  final needsScan =
-      query.filterYears.isNotEmpty ||
-      query.zones.isNotEmpty ||
-      query.caneTypes.isNotEmpty ||
-      query.planted.isNotEmpty ||
-      query.groups.isNotEmpty ||
-      query.search.trim().isNotEmpty;
+  final filter = _filterSqlOf(query);
+  final search = query.search.trim();
   for (final season in _seasonsOf(query.years, synced)) {
     final db = await PlotDb.open(uid, season);
-    if (!needsScan) {
-      total += await db.countBox(west, south, east, north);
-      continue;
-    }
-    var offset = 0;
-    const page = 400;
-    while (true) {
-      final rows = await db.queryBoxRows(
+    if (search.isEmpty) {
+      // นับใน SQLite ทั้งหมด — ไม่ดึงแถวมานับใน Dart
+      total += await db.countWhere(
+        filter.where,
+        filter.args,
         west,
         south,
         east,
         north,
-        limit: page,
-        offset: offset,
-        columns: const [
-          'id',
-          'productionYear',
-          'zone',
-          'caneType',
-          'caneGroup',
-          'searchText',
-        ],
+      );
+      continue;
+    }
+    var after = 0;
+    while (true) {
+      final rows = await db.queryTileRows(
+        filter.where,
+        filter.args,
+        west,
+        south,
+        east,
+        north,
+        columns: const ['rowid', 'searchText'],
+        limit: _rowsPerQuery,
+        afterRowId: after,
       );
       if (rows.isEmpty) break;
       for (final row in rows) {
-        if (_rowVisible(row, query)) total++;
+        if (looseContains('${row['searchText'] ?? ''}', search)) total++;
       }
-      if (rows.length < page) break;
-      offset += page;
+      after = (rows.last['rowid'] as num).toInt();
+      if (rows.length < _rowsPerQuery) break;
     }
   }
   return total;
